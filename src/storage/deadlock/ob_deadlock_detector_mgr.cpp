@@ -15,6 +15,8 @@
  */
 
 #include "ob_deadlock_detector_mgr.h"
+#include <algorithm>
+#include "lib/thread/ob_thread_name.h"
 #include "share/rc/ob_server_runtime.h"
 #include "storage/deadlock/ob_lcl_scheme/ob_lcl_node.h"
 #include "ob_deadlock_inner_table_service.h"
@@ -32,32 +34,35 @@ uint64_t ObDeadLockDetectorMgr::InnerAllocHandle::InnerFactory::release_count_ =
 const char * MEMORY_LABEL = "DeadLock";
 constexpr int64_t DEADLOCK_LOCAL_TASK_QUEUE_LIMIT = 64 * 1024;
 
-ObDeadLockLocalTaskQueue::Task::Task(const TaskType type)
+ObDeadLockDetectorMgr::Task::Task(const TaskType type)
   : type_(type),
+    phase_width_us_(0),
     lclv_(INVALID_VALUE),
     send_ts_(INVALID_VALUE)
 {
 }
 
-int ObDeadLockLocalTaskQueue::Task::set_lcl_state(const UserBinaryKey &dest_key,
-                                                   const int64_t lclv,
-                                                   const ObLCLLabel &label,
-                                                   const int64_t send_ts)
+int ObDeadLockDetectorMgr::Task::set_lcl_state(const UserBinaryKey &dest_key,
+                                              const int64_t lclv,
+                                              const ObLCLLabel &label,
+                                              const int64_t send_ts,
+                                              const int32_t phase_width_us)
 {
   int ret = OB_SUCCESS;
   if (!dest_key.is_valid() || INVALID_VALUE == lclv ||
-      !label.is_valid() || INVALID_VALUE == send_ts) {
+      !label.is_valid() || INVALID_VALUE == send_ts || phase_width_us <= 0) {
     ret = OB_INVALID_ARGUMENT;
   } else {
     dest_key_ = dest_key;
     lclv_ = lclv;
     label_ = label;
     send_ts_ = send_ts;
+    phase_width_us_ = phase_width_us;
   }
   return ret;
 }
 
-int ObDeadLockLocalTaskQueue::Task::set_cycle_info(const ObDeadLockCycleInfo &cycle_info)
+int ObDeadLockDetectorMgr::Task::set_cycle_info(const ObDeadLockCycleInfo &cycle_info)
 {
   int ret = OB_SUCCESS;
   if (!cycle_info.is_valid()) {
@@ -67,8 +72,8 @@ int ObDeadLockLocalTaskQueue::Task::set_cycle_info(const ObDeadLockCycleInfo &cy
   return ret;
 }
 
-int ObDeadLockLocalTaskQueue::Task::set_parent_notification(const UserBinaryKey &parent_key,
-                                                            const UserBinaryKey &child_key)
+int ObDeadLockDetectorMgr::Task::set_parent_notification(const UserBinaryKey &parent_key,
+                                                        const UserBinaryKey &child_key)
 {
   int ret = OB_SUCCESS;
   if (!parent_key.is_valid() || !child_key.is_valid()) {
@@ -80,194 +85,91 @@ int ObDeadLockLocalTaskQueue::Task::set_parent_notification(const UserBinaryKey 
   return ret;
 }
 
-ObDeadLockLocalTaskQueue::ObDeadLockLocalTaskQueue()
-  : is_inited_(false),
-    is_running_(false),
-    mgr_(nullptr)
-{
-}
-
-ObDeadLockLocalTaskQueue::~ObDeadLockLocalTaskQueue()
-{
-  destroy();
-}
-
-int ObDeadLockLocalTaskQueue::init(ObDeadLockDetectorMgr *mgr)
+int ObDeadLockDetectorMgr::push_task_(Task *task)
 {
   int ret = OB_SUCCESS;
-  bool thread_pool_inited = false;
-  if (is_inited_) {
-    ret = OB_INIT_TWICE;
-  } else if (OB_ISNULL(mgr)) {
-    ret = OB_INVALID_ARGUMENT;
-  } else if (OB_FAIL(common::ObLinkQueueThreadPool::init(
-                 1, DEADLOCK_LOCAL_TASK_QUEUE_LIMIT, "DeadLockLocal"))) {
-  } else if (FALSE_IT(thread_pool_inited = true)) {
-  } else if (OB_FAIL(common::ObLinkQueueThreadPool::set_adaptive_thread(1, 1))) {
-  } else {
-    common::ObLinkQueueThreadPool::set_run_wrapper(share::server_runtime());
-    mgr_ = mgr;
-    is_inited_ = true;
-  }
-  if (OB_FAIL(ret) && thread_pool_inited) {
-    common::ObLinkQueueThreadPool::destroy();
-  }
-  return ret;
-}
-
-int ObDeadLockLocalTaskQueue::start()
-{
-  int ret = OB_SUCCESS;
-  if (!is_inited_) {
-    ret = OB_NOT_INIT;
-  } else if (common::ObLinkQueueThreadPool::get_thread_count() <= 0 &&
-             !common::ObLinkQueueThreadPool::try_expand_one(1)) {
+  if (tasks_.get_size() >= DEADLOCK_LOCAL_TASK_QUEUE_LIMIT) {
+    ret = OB_EAGAIN;
+  } else if (!tasks_.add_last(task)) {
     ret = OB_ERR_UNEXPECTED;
-    DETECT_LOG(WARN, "start local deadlock task queue failed", KR(ret));
-  } else {
-    ATOMIC_STORE(&is_running_, true);
+  }
+  if (ret != OB_SUCCESS) {
+    OB_DELETE(Task, MEMORY_LABEL, task);
   }
   return ret;
 }
 
-void ObDeadLockLocalTaskQueue::stop()
-{
-  if (is_inited_) {
-    ATOMIC_STORE(&is_running_, false);
-    common::ObLinkQueueThreadPool::stop();
-  }
-}
-
-void ObDeadLockLocalTaskQueue::wait()
-{
-  if (is_inited_) {
-    common::ObLinkQueueThreadPool::wait();
-  }
-}
-
-void ObDeadLockLocalTaskQueue::destroy()
-{
-  if (is_inited_) {
-    common::ObLinkQueueThreadPool::stop();
-    common::ObLinkQueueThreadPool::wait();
-    common::ObLinkQueueThreadPool::destroy();
-    ATOMIC_STORE(&is_running_, false);
-    mgr_ = nullptr;
-    is_inited_ = false;
-  }
-}
-
-int ObDeadLockLocalTaskQueue::push_task_(Task *task)
-{
-  int ret = OB_SUCCESS;
-  if (OB_ISNULL(task)) {
-    ret = OB_INVALID_ARGUMENT;
-  } else if (!is_inited_) {
-    ret = OB_NOT_INIT;
-  } else if (!ATOMIC_LOAD(&is_running_)) {
-    ret = OB_NOT_RUNNING;
-  } else if (OB_FAIL(common::ObLinkQueueThreadPool::push(task))) {
-  }
-  if (OB_FAIL(ret) && OB_NOT_NULL(task)) {
-    destroy_task_(task);
-  }
-  return ret;
-}
-
-int ObDeadLockLocalTaskQueue::push_lcl_state(const UserBinaryKey &dest_key,
-                                             const int64_t lclv,
-                                             const ObLCLLabel &label,
-                                             const int64_t send_ts)
+int ObDeadLockDetectorMgr::post_lcl_state_(const UserBinaryKey &dest_key,
+                                          const int64_t lclv,
+                                          const ObLCLLabel &label,
+                                          const int64_t send_ts,
+                                          const int32_t phase_width_us)
 {
   int ret = OB_SUCCESS;
   Task *task = OB_NEW(Task, MEMORY_LABEL, TaskType::LCL_STATE);
   if (OB_ISNULL(task)) {
     ret = OB_ALLOCATE_MEMORY_FAILED;
-  } else if (OB_FAIL(task->set_lcl_state(dest_key, lclv, label, send_ts))) {
-    destroy_task_(task);
+  } else if (OB_FAIL(task->set_lcl_state(dest_key, lclv, label, send_ts, phase_width_us))) {
+    OB_DELETE(Task, MEMORY_LABEL, task);
   } else {
     ret = push_task_(task);
   }
   return ret;
 }
 
-int ObDeadLockLocalTaskQueue::push_cycle_info(const ObDeadLockCycleInfo &cycle_info)
+int ObDeadLockDetectorMgr::post_cycle_info_(const ObDeadLockCycleInfo &cycle_info)
 {
   int ret = OB_SUCCESS;
   Task *task = OB_NEW(Task, MEMORY_LABEL, TaskType::CYCLE_INFO);
   if (OB_ISNULL(task)) {
     ret = OB_ALLOCATE_MEMORY_FAILED;
   } else if (OB_FAIL(task->set_cycle_info(cycle_info))) {
-    destroy_task_(task);
+    OB_DELETE(Task, MEMORY_LABEL, task);
   } else {
     ret = push_task_(task);
   }
   return ret;
 }
 
-int ObDeadLockLocalTaskQueue::push_parent_notification(const UserBinaryKey &parent_key,
-                                                       const UserBinaryKey &child_key)
+int ObDeadLockDetectorMgr::post_parent_notification_(const UserBinaryKey &parent_key,
+                                                    const UserBinaryKey &child_key)
 {
   int ret = OB_SUCCESS;
   Task *task = OB_NEW(Task, MEMORY_LABEL, TaskType::PARENT_NOTIFICATION);
   if (OB_ISNULL(task)) {
     ret = OB_ALLOCATE_MEMORY_FAILED;
   } else if (OB_FAIL(task->set_parent_notification(parent_key, child_key))) {
-    destroy_task_(task);
+    OB_DELETE(Task, MEMORY_LABEL, task);
   } else {
     ret = push_task_(task);
   }
   return ret;
 }
 
-void ObDeadLockLocalTaskQueue::handle(common::LinkTask *task)
+void ObDeadLockDetectorMgr::dispatch_tasks_()
 {
-  int ret = OB_SUCCESS;
-  Task *local_task = static_cast<Task *>(task);
-  if (OB_ISNULL(local_task) || OB_ISNULL(mgr_)) {
-    ret = OB_ERR_UNEXPECTED;
-    DETECT_LOG(WARN, "invalid local deadlock task", KR(ret), KP(local_task), KP_(mgr));
-  } else if (mgr_->is_stopping_()) {
-    // Drop queued propagation during shutdown. The copied task is released below.
-  } else if (TaskType::LCL_STATE == local_task->type_) {
-    if (OB_FAIL(mgr_->process_lcl_state_(local_task->dest_key_,
-                                         local_task->lclv_,
-                                         local_task->label_,
-                                         local_task->send_ts_))) {
+  // Yield to periodic propagation even if handling a message queues more messages.
+  constexpr int64_t batch_size = 64;
+  for (int64_t i = 0; i < batch_size && !tasks_.is_empty() && !is_stopping_(); ++i) {
+    Task *task = tasks_.remove_first();
+    switch (task->type_) {
+    case TaskType::LCL_STATE:
+      (void)process_lcl_state_(task->dest_key_, task->lclv_, task->label_, task->send_ts_, task->phase_width_us_);
+      break;
+    case TaskType::CYCLE_INFO:
+      (void)process_cycle_info_(task->cycle_info_);
+      break;
+    case TaskType::PARENT_NOTIFICATION:
+      (void)process_parent_notification_(task->dest_key_, task->child_key_);
+      break;
     }
-  } else if (TaskType::CYCLE_INFO == local_task->type_) {
-    if (OB_FAIL(mgr_->process_cycle_info_(local_task->cycle_info_))) {
-    }
-  } else if (TaskType::PARENT_NOTIFICATION == local_task->type_) {
-    if (OB_FAIL(mgr_->process_parent_notification_(local_task->dest_key_,
-                                                   local_task->child_key_))) {
-    }
-  } else {
-    ret = OB_ERR_UNEXPECTED;
-    DETECT_LOG(WARN, "unknown local deadlock task type", KR(ret), KPC(local_task));
-  }
-  if (OB_NOT_NULL(local_task)) {
-    destroy_task_(local_task);
-  }
-}
-
-void ObDeadLockLocalTaskQueue::handle_drop(common::LinkTask *task)
-{
-  destroy_task_(static_cast<Task *>(task));
-}
-
-void ObDeadLockLocalTaskQueue::destroy_task_(Task *task)
-{
-  if (OB_NOT_NULL(task)) {
     OB_DELETE(Task, MEMORY_LABEL, task);
   }
 }
 
-// definition and initializaion of class static member
-
 ObDeadLockDetectorMgr::ObDeadLockDetectorMgr()
-: is_inited_(false),
-stop_ts_(0) {}
+  : is_inited_(false), stopping_(false), next_scan_ts_(INT64_MAX)
+{}
 
 /* * * * * * definition of ObDeadLockDetectorMgr::InnerAllocHandle * * * * */
 
@@ -382,32 +284,20 @@ int ObDeadLockDetectorMgr::server_module_init(ObDeadLockDetectorMgr *&p_deadlock
 
 int ObDeadLockDetectorMgr::init()
 {
-  #define PRINT_WRAPPER KR(ret)
   int ret = OB_SUCCESS;
-  bool detector_map_inited = false;
-  
   if (is_inited_) {
     ret = OB_INIT_TWICE;
-    DETECT_LOG(WARN, "deadlock detector manager init twice", PRINT_WRAPPER);
   } else if (OB_FAIL(ObDeadLockInnerTableService::init())) {
+  } else if (OB_FAIL(scan_cond_.init(ObWaitEventIds::DEFAULT_COND_WAIT))) {
+  } else if (OB_FAIL(detector_map_.init(ObMemAttr(MEMORY_LABEL)))) {
+    scan_cond_.destroy();
   } else {
-    ObMemAttr attr(MEMORY_LABEL);
-    if (OB_FAIL(time_wheel_.init(TIME_WHEEL_PRECISION_US,
-                                 TIMER_THREAD_COUNT,
-                                 DETECTOR_TIMER_NAME))) {
-    } else if (OB_FAIL(detector_map_.init(attr))) {
-    } else if (FALSE_IT(detector_map_inited = true)) {
-    } else if (OB_FAIL(local_task_queue_.init(this))) {
-    } else {
-      ATOMIC_STORE(&stop_ts_, 0);
-      is_inited_ = true;
-      DETECT_LOG(INFO, "ObDeadLockDetectorMgr init success", PRINT_WRAPPER);
-    }
-    DETECT_LOG(INFO, "ObDeadLockDetectorMgr init called", PRINT_WRAPPER, K(lbt()));
+    set_run_wrapper(share::server_runtime());
+    ATOMIC_STORE(&stopping_, false);
+    next_scan_ts_ = INT64_MAX;
+    is_inited_ = true;
   }
-
   return ret;
-  #undef PRINT_WRAPPER
 }
 
 int ObDeadLockDetectorMgr::start()
@@ -415,73 +305,103 @@ int ObDeadLockDetectorMgr::start()
   int ret = OB_SUCCESS;
   if (!is_inited_) {
     ret = OB_NOT_INIT;
-    DETECT_LOG(WARN, "deadlock detector manager is not initialized", KR(ret));
-  } else if (is_stopping_()) {
-    ret = OB_IN_STOP_STATE;
-  } else if (OB_FAIL(local_task_queue_.start())) {
-  } else if (OB_FAIL(time_wheel_.start())) {
-    DETECT_LOG(WARN, "time wheel start failed");
-    local_task_queue_.stop();
-    local_task_queue_.wait();
+  } else {
+    ObThreadCondGuard guard(scan_cond_);
+    if (is_stopping_()) {
+      ret = OB_IN_STOP_STATE;
+    } else if (ATOMIC_LOAD(&has_set_stop())) {
+      ret = lib::Threads::start();
+    }
   }
   return ret;
 }
 
-bool ObDeadLockDetectorMgr::ActivateFn::operator()(const UserBinaryKey &key,
-                                                   ObIDeadLockDetector *p_detector)
+void ObDeadLockDetectorMgr::run1()
 {
-  UNUSED(key);
-  p_detector->unregister_timer_task();
-  return true;
+  lib::set_thread_name("DeadLockLocal", 0);
+  while (!is_stopping_()) {
+    int64_t scan_ts = 0;
+    {
+      ObThreadCondGuard guard(scan_cond_);
+      while (!is_stopping_()) {
+        const int64_t now = ObClockGenerator::getRealClock();
+        if (next_scan_ts_ <= now) {
+          scan_ts = now;
+          // A registration can publish an earlier deadline while this scan runs.
+          next_scan_ts_ = INT64_MAX;
+          break;
+        } else if (!tasks_.is_empty()) {
+          break;
+        } else {
+          scan_cond_.wait_us(next_scan_ts_ == INT64_MAX ? 0 : next_scan_ts_ - now);
+        }
+      }
+    }
+    if (scan_ts > 0) {
+      int64_t earliest = INT64_MAX;
+      auto scan = [&](const UserBinaryKey &, ObIDeadLockDetector *node) {
+        if (!is_stopping_()) {
+          const int64_t next = node->scan_if_due(scan_ts);
+          earliest = std::min(earliest, next);
+          dispatch_tasks_();
+        }
+        return !is_stopping_();
+      };
+      (void)detector_map_.for_each(scan);
+      ObThreadCondGuard guard(scan_cond_);
+      next_scan_ts_ = std::min(next_scan_ts_, earliest);
+    }
+    dispatch_tasks_();
+  }
+  while (!tasks_.is_empty()) {
+    Task *task = tasks_.remove_first();
+    OB_DELETE(Task, MEMORY_LABEL, task);
+  }
 }
 
 void ObDeadLockDetectorMgr::stop()
 {
-  int ret = OB_SUCCESS;
-  if (!is_inited_) {
-    DETECT_LOG(WARN, "deadlock detector manager is not initialized");
-  } else if (!is_stopping_()) {
-    const int64_t stop_ts = ObClockGenerator::getRealClock();
-    ATOMIC_STORE(&stop_ts_, stop_ts > 0 ? stop_ts : 1);
-    ActivateFn fn;
-    detector_map_.for_each(fn);
-    if (time_wheel_.is_running() && OB_FAIL(time_wheel_.stop())) {
-      DETECT_LOG(WARN, "ObDeadLockDetectorMgr stop time wheel failed", KR(ret));
-    }
-    local_task_queue_.stop();
+  if (is_inited_) {
+    ObThreadCondGuard guard(scan_cond_);
+    ATOMIC_STORE(&stopping_, true);
+    lib::Threads::stop();
+    scan_cond_.signal();
   }
 }
 
-void ObDeadLockDetectorMgr::wait()
-{
-  int ret = OB_SUCCESS;
-  if (!is_inited_) {
-    DETECT_LOG(WARN, "deadlock detector manager is not initialized");
-  } else if (OB_FAIL(time_wheel_.wait())) {
-  }
-  local_task_queue_.wait();
-}
-
-// ObDeadLockDetectorMgr destroy process, all related role should be destroyed within this
 void ObDeadLockDetectorMgr::destroy()
 {
-  int ret = OB_SUCCESS;
-  if (false == is_inited_) {
-    DETECT_LOG(WARN, "ObDeadLockDetectorMgr not init or has been destroyed");
-  } else {
-    if (!is_stopping_()) {
-      stop();
-    }
+  if (is_inited_) {
+    stop();
     wait();
-    local_task_queue_.destroy();
+    lib::Threads::destroy();
     detector_map_.destroy();
-    time_wheel_.destroy();
+    scan_cond_.destroy();
     is_inited_ = false;
-    DETECT_LOG(INFO, "ObDeadLockDetectorMgr destroy success");
   }
-  DETECT_LOG(INFO, "ObDeadLockDetectorMgr destroy called", K(lbt()));
+}
 
-  return;
+int ObDeadLockDetectorMgr::publish_detector_(const UserBinaryKey &key, ObIDeadLockDetector *detector)
+{
+  int ret = OB_SUCCESS;
+  ObThreadCondGuard guard(scan_cond_);
+  const int64_t interval = ::oceanbase::config::_lcl_op_interval();
+  if (is_stopping_()) {
+    ret = OB_IN_STOP_STATE;
+  } else if (interval == 0 || ATOMIC_LOAD(&has_set_stop())) {
+    ret = OB_NOT_RUNNING;
+  } else {
+    const int64_t first_scan = detector->schedule_first_scan(interval);
+    ret = detector_map_.insert_and_get(key, detector);
+    if (OB_SUCC(ret)) {
+      detector_map_.revert(detector);
+      if (first_scan < next_scan_ts_) {
+        next_scan_ts_ = first_scan;
+        scan_cond_.signal();
+      }
+    }
+  }
+  return ret;
 }
 
 int ObDeadLockDetectorMgr::get_detector_(const UserBinaryKey &user_key,
@@ -501,52 +421,27 @@ int ObDeadLockDetectorMgr::get_detector_(const UserBinaryKey &user_key,
   return ret;
 }
 
-int ObDeadLockDetectorMgr::unregister_key_(const UserBinaryKey &key)
+int ObDeadLockDetectorMgr::unregister_key_(const UserBinaryKey &key, const ObIDeadLockDetector *expected)
 {
-  #define PRINT_WRAPPER KR(ret), K(key)
-  int ret = common::OB_SUCCESS;
+  int ret = OB_SUCCESS;
   DetectorRefGuard ref_guard;
+  ObThreadCondGuard guard(scan_cond_);
   if (OB_FAIL(get_detector_(key, ref_guard))) {
-    // DETECT_LOG(WARN, "get_detector failed", PRINT_WRAPPER);
+  } else if (expected != nullptr && expected != ref_guard.get_detector()) {
+    // An expired registration can still be pinned by the scan after its key was reused.
+    ret = OB_ENTRY_NOT_EXIST;
   } else {
-    ref_guard.get_detector()->unregister_timer_task();
-    if (OB_FAIL(detector_map_.del(key))) {
-    } else {
-    }
+    ref_guard.get_detector()->retire();
+    ret = detector_map_.del(key);
   }
   return ret;
-  #undef PRINT_WRAPPER
-}
-
-int ObDeadLockDetectorMgr::post_lcl_state_(const UserBinaryKey &dest_key,
-                                           const int64_t lclv,
-                                           const ObLCLLabel &label,
-                                           const int64_t send_ts)
-{
-  return is_stopping_()
-      ? OB_IN_STOP_STATE
-      : local_task_queue_.push_lcl_state(dest_key, lclv, label, send_ts);
-}
-
-int ObDeadLockDetectorMgr::post_cycle_info_(const ObDeadLockCycleInfo &cycle_info)
-{
-  return is_stopping_()
-      ? OB_IN_STOP_STATE
-      : local_task_queue_.push_cycle_info(cycle_info);
-}
-
-int ObDeadLockDetectorMgr::post_parent_notification_(const UserBinaryKey &parent_key,
-                                                     const UserBinaryKey &child_key)
-{
-  return is_stopping_()
-      ? OB_IN_STOP_STATE
-      : local_task_queue_.push_parent_notification(parent_key, child_key);
 }
 
 int ObDeadLockDetectorMgr::process_lcl_state_(const UserBinaryKey &dest_key,
                                               const int64_t lclv,
                                               const ObLCLLabel &label,
-                                              const int64_t send_ts)
+                                              const int64_t send_ts,
+                                              const int32_t phase_width_us)
 {
   CHECK_INIT();
   CHECK_ARGS(dest_key, lclv, label, send_ts);
@@ -560,7 +455,7 @@ int ObDeadLockDetectorMgr::process_lcl_state_(const UserBinaryKey &dest_key,
     } else {
       DETECT_LOG(WARN, "fail to get detector", PRINT_WRAPPER);
     }
-  } else if (OB_FAIL(ref_guard.get_detector()->process_lcl_state(lclv, label, send_ts))) {
+  } else if (OB_FAIL(ref_guard.get_detector()->process_lcl_state(lclv, label, send_ts, phase_width_us))) {
     ObIDeadLockDetector *detector = ref_guard.get_detector();
     DETECT_LOG(WARN, "fail to process lcl state", PRINT_WRAPPER, KP(detector));
   } else {}
@@ -646,30 +541,11 @@ int ObDeadLockDetectorMgr::process_parent_notification_(const UserBinaryKey &par
                                                             0,
                                                             true,
                                                             p_detector))) {
-    } else if (OB_FAIL(detector_map_.insert_and_get(binary_key, p_detector))) {
-      DETECT_LOG(WARN, "detector_map_ insert key and value failed", PRINT_WRAPPER);
-      p_deadlock_detector_mgr->inner_alloc_handle_.inner_factory_.release(p_detector);
-    } else if (is_stopping_()) {
-      ret = OB_IN_STOP_STATE;
-      (void)detector_map_.del(binary_key);
-      detector_map_.revert(p_detector);
-    } else if (FALSE_IT(p_detector->set_timeout(10 * 1000 * 1000))) {
-    } else if (OB_FAIL(p_detector->register_timer_task())) {
-      if (common::OB_ENTRY_NOT_EXIST == ret) {
-        ret = common::OB_EAGAIN;// telling user there is a concurrent problem, need retry
-      }
-      DETECT_LOG(WARN, "start timer task failed", PRINT_WRAPPER);
-      (void)detector_map_.del(binary_key);
-      detector_map_.revert(p_detector);
     } else {
-      if (OB_FAIL(p_detector->block(resource))) {
-        DETECT_LOG(WARN, "block child failed", PRINT_WRAPPER);
-        p_detector->unregister_timer_task();
-        (void)detector_map_.del(binary_key);
-      } else {
-        DETECT_LOG(INFO, "register parent key success", PRINT_WRAPPER);
+      p_detector->set_timeout(10_s);
+      if (OB_FAIL(p_detector->block(resource)) || OB_FAIL(publish_detector_(binary_key, p_detector))) {
+        inner_alloc_handle_.inner_factory_.release(p_detector);
       }
-      detector_map_.revert(p_detector);
     }
   } else {
     DETECT_LOG(WARN, "get parent detector failed", PRINT_WRAPPER);

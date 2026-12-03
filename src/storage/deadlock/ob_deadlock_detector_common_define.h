@@ -56,8 +56,11 @@ public:
 public:
   virtual int add_parent(const ObDependencyResource &) = 0;
   virtual void set_timeout(const uint64_t timeout) = 0;
-  virtual int register_timer_task() = 0;
-  virtual void unregister_timer_task() = 0;
+  // The manager schedules the first scan before publishing the node. Subsequent
+  // scans run on the local worker with a map reference and return its next deadline.
+  virtual int64_t schedule_first_scan(int64_t interval) = 0;
+  virtual int64_t scan_if_due(int64_t now) = 0;
+  virtual void retire() = 0;
   virtual void dec_count_down_allow_detect() = 0;
   virtual int64_t to_string(char *buffer, const int64_t length) const = 0;// for debugging
   virtual const ObDetectorPriority &get_priority() const = 0;// return detector's priority
@@ -74,7 +77,7 @@ public:
   virtual int process_cycle_info(const ObDeadLockCycleInfo &) = 0;
   virtual int process_lcl_state(const int64_t lclv,
                                 const ObLCLLabel &label,
-                                const int64_t send_ts) = 0;
+                                const int64_t send_ts, int32_t phase_width_us) = 0;
 };
 
 class ObDetectorPriority

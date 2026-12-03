@@ -21,8 +21,9 @@
 #include "ob_deadlock_detector_common_define.h"
 #include "ob_deadlock_parameters.h"
 #include "lib/hash/ob_link_hashmap.h"
-#include "lib/thread/ob_simple_thread_pool.h"
-#include "share/ob_time_wheel.h"
+#include "lib/list/ob_dlist.h"
+#include "lib/lock/ob_thread_cond.h"
+#include "lib/thread/threads.h"
 #include "lib/utility/utility.h"
 #include "lib/allocator/ob_malloc.h"
 #include "ob_deadlock_arg_checker.h"
@@ -38,64 +39,6 @@ namespace share
 {
 namespace detector
 {
-class ObDeadLockDetectorMgr;
-
-class ObDeadLockLocalTaskQueue : public common::ObLinkQueueThreadPool
-{
-public:
-  ObDeadLockLocalTaskQueue();
-  ~ObDeadLockLocalTaskQueue();
-  int init(ObDeadLockDetectorMgr *mgr);
-  int start();
-  void stop();
-  void wait();
-  void destroy();
-  int push_lcl_state(const UserBinaryKey &dest_key,
-                     const int64_t lclv,
-                     const ObLCLLabel &label,
-                     const int64_t send_ts);
-  int push_cycle_info(const ObDeadLockCycleInfo &cycle_info);
-  int push_parent_notification(const UserBinaryKey &parent_key,
-                               const UserBinaryKey &child_key);
-protected:
-  void handle(common::LinkTask *task) override;
-  void handle_drop(common::LinkTask *task) override;
-private:
-  enum class TaskType
-  {
-    LCL_STATE,
-    CYCLE_INFO,
-    PARENT_NOTIFICATION
-  };
-  class Task : public common::LinkTask
-  {
-  public:
-    explicit Task(const TaskType type);
-    int set_lcl_state(const UserBinaryKey &dest_key,
-                      const int64_t lclv,
-                      const ObLCLLabel &label,
-                      const int64_t send_ts);
-    int set_cycle_info(const ObDeadLockCycleInfo &cycle_info);
-    int set_parent_notification(const UserBinaryKey &parent_key,
-                                const UserBinaryKey &child_key);
-    TO_STRING_KV(K_(type), K_(dest_key), K_(child_key), K_(lclv),
-                 K_(label), K_(send_ts), K_(cycle_info));
-    TaskType type_;
-    UserBinaryKey dest_key_;
-    UserBinaryKey child_key_;
-    int64_t lclv_;
-    ObLCLLabel label_;
-    int64_t send_ts_;
-    ObDeadLockCycleInfo cycle_info_;
-  };
-  int push_task_(Task *task);
-  static void destroy_task_(Task *task);
-private:
-  bool is_inited_;
-  bool is_running_;
-  ObDeadLockDetectorMgr *mgr_;
-};
-
 // ObDeadLockDetectorMgr is the process-local manager for all detector instances.
 // Operations including register, unregister, block, and activate,
 // specified by variable types of user key, no need of building a user adapter layer
@@ -107,12 +50,10 @@ private:
 // 3, build directed dependency relationship between two detector: block()
 // 4, remove directed dependency relationship between two detector: activate()
 // all interfaces above thread-safe guaranteed
-class ObDeadLockDetectorMgr
+class ObDeadLockDetectorMgr : private lib::Threads
 {
   friend class DetectorRefGuard;
-  friend class ActivateFn;
   friend class ObLCLNode;
-  friend class ObDeadLockLocalTaskQueue;
 public:
   static bool is_deadlock_enabled() { return ::oceanbase::config::_lcl_op_interval() != 0; }
 public:
@@ -121,9 +62,9 @@ public:
   // should be callde from partition_service's init()
   int init();
   static int server_module_init(ObDeadLockDetectorMgr *&p_deadlock_detector_mgr);
-  int start();
-  void stop();
-  void wait();
+  int start() override;
+  void stop() override;
+  using lib::Threads::wait;
   // all inner object centralized destruction interface,
   // should be called from partition_service's destroy()
   void destroy();
@@ -148,7 +89,6 @@ public:
   // ungister resource operation
   template<typename KeyType>
   int unregister_key(const KeyType &key);
-  int unregister_key_(const UserBinaryKey &key);
   // build directed dependency relationship between two detector
   template<typename T1, typename T2, typename std::enable_if<!std::is_base_of<common::ObIArray<ObDependencyResource>, T2>::value, bool>::type = true>
   int block(const T1 &src_key, const T2 &dest_key);
@@ -175,26 +115,48 @@ public:
   int activate_all(const T1 &src_key);
 
 private:
-  // exposed to local detector scheduling only
-  common::ObTimeWheel& get_time_wheel() { return time_wheel_; }
+  enum class TaskType { LCL_STATE, CYCLE_INFO, PARENT_NOTIFICATION };
+  struct Task : public common::ObDLinkBase<Task>
+  {
+    explicit Task(TaskType type);
+    int set_lcl_state(const UserBinaryKey &dest_key, int64_t lclv,
+                      const ObLCLLabel &label, int64_t send_ts, int32_t phase_width_us);
+    int set_cycle_info(const ObDeadLockCycleInfo &cycle_info);
+    int set_parent_notification(const UserBinaryKey &parent_key, const UserBinaryKey &child_key);
+    TaskType type_;
+    int32_t phase_width_us_;
+    UserBinaryKey dest_key_;
+    UserBinaryKey child_key_;
+    int64_t lclv_;
+    ObLCLLabel label_;
+    int64_t send_ts_;
+    ObDeadLockCycleInfo cycle_info_;
+  };
+  void run1() override;
+  int publish_detector_(const UserBinaryKey &key, ObIDeadLockDetector *detector);
+  int unregister_key_(const UserBinaryKey &key, const ObIDeadLockDetector *expected = nullptr);
+  int push_task_(Task *task);
+  void dispatch_tasks_();
   int post_lcl_state_(const UserBinaryKey &dest_key,
                       const int64_t lclv,
                       const ObLCLLabel &label,
-                      const int64_t send_ts);
+                      const int64_t send_ts,
+                      const int32_t phase_width_us);
   int post_cycle_info_(const ObDeadLockCycleInfo &cycle_info);
   int post_parent_notification_(const UserBinaryKey &parent_key,
                                 const UserBinaryKey &child_key);
   int process_lcl_state_(const UserBinaryKey &dest_key,
                          const int64_t lclv,
                          const ObLCLLabel &label,
-                         const int64_t send_ts);
+                         const int64_t send_ts,
+                         const int32_t phase_width_us);
   int process_cycle_info_(const ObDeadLockCycleInfo &cycle_info);
   int process_parent_notification_(const UserBinaryKey &parent_key,
                                    const UserBinaryKey &child_key);
   int check_and_report_cycle_(const ObDeadLockCycleInfo &cycle_info);
   uint64_t calculate_cycle_hash_(const ObDeadLockCycleInfo &cycle_info);
   int check_and_record_cycle_hash_(const uint64_t hash);
-  bool is_stopping_() const { return ATOMIC_LOAD(&stop_ts_) > 0; }
+  bool is_stopping_() const { return ATOMIC_LOAD(&stopping_); }
 
   // define for ObLinkHashMap
   class InnerAllocHandle
@@ -237,19 +199,13 @@ private:
     ObIDeadLockDetector* p_detector_;
   };
 
-  class ActivateFn
-  {
-  public:
-    bool operator()(const UserBinaryKey &key, ObIDeadLockDetector *p_detector);
-  };
-
   int get_detector_(const UserBinaryKey &user_key, DetectorRefGuard &detector_guard);
 
   bool is_inited_;// marked ObDeadLockDetectorMgr hash been inited or not
-  int64_t stop_ts_;// nonzero after stop() begins
-  // one timer per manager for periodic detector propagation
-  common::ObTimeWheel time_wheel_;
-  ObDeadLockLocalTaskQueue local_task_queue_;
+  bool stopping_;
+  common::ObThreadCond scan_cond_;
+  int64_t next_scan_ts_;  // guarded by scan_cond_; INT64_MAX when idle
+  common::ObDList<Task> tasks_;  // only the detector thread sends and consumes LCL messages
   common::ObLinkHashMap<UserBinaryKey,
                         ObIDeadLockDetector,
                         InnerAllocHandle,
@@ -307,22 +263,8 @@ int ObDeadLockDetectorMgr::register_key(const KeyType &key,
                                                           count_down_allow_detect,
                                                           auto_activate_when_detected,
                                                           p_detector))) {
-    } else if (OB_FAIL(detector_map_.insert_and_get(binary_key, p_detector))) {
-      DETECT_LOG(WARN, "detector_map_ insert key and value failed", PRINT_WRAPPER, KP(p_detector));
+    } else if (OB_FAIL(publish_detector_(binary_key, p_detector))) {
       inner_alloc_handle_.inner_factory_.release(p_detector);
-    } else if (is_stopping_()) {
-      ret = common::OB_IN_STOP_STATE;
-      (void)detector_map_.del(binary_key);
-      detector_map_.revert(p_detector);
-    } else if (OB_FAIL(p_detector->register_timer_task())) {
-      if (common::OB_ENTRY_NOT_EXIST == ret) {
-        ret = common::OB_EAGAIN;// telling user there is a concurrent problem, need retry
-      }
-      DETECT_LOG(WARN, "start timer task failed", PRINT_WRAPPER, KP(p_detector));
-      (void)detector_map_.del(binary_key);
-      detector_map_.revert(p_detector);
-    } else {
-      detector_map_.revert(p_detector);
     }
   } else {
     DETECT_LOG(ERROR, "get key error, couldn't handle", PRINT_WRAPPER);

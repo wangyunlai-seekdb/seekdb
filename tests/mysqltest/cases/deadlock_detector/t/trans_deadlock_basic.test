@@ -11,7 +11,9 @@ connect (conn2,$OBMYSQL_MS0,$OBMYSQL_USR,$OBMYSQL_PWD,test,$OBMYSQL_PORT);
 connect (conn0,$OBMYSQL_MS0,admin,$OBMYSQL_PWD,oceanbase,$OBMYSQL_PORT);
 
 connection conn0;
-alter system set _lcl_op_interval = '10ms';
+let $saved_lcl_interval = `SELECT value FROM oceanbase.__all_virtual_sys_parameter_stat WHERE name = '_lcl_op_interval' LIMIT 1`;
+# A 1.4s scan used to land in the same LCL phase on every round.
+alter system set _lcl_op_interval = '1400ms';
 
 connection conn1;
 --disable_warnings
@@ -28,6 +30,7 @@ connection conn2;
 set ob_query_timeout = 1000000000;
 set ob_trx_timeout = 1000000000;
 set ob_trx_idle_timeout = 1000000000;
+set ob_trx_lock_timeout = 25000000;
 
 # single-partition table
 create table t1(a int primary key);
@@ -68,6 +71,8 @@ commit;
 
 select * from t1 order by a;
 # ================= CASE 2: local partitioned-table deadlock =================
+connection conn0;
+alter system set _lcl_op_interval = '10ms';
 connection conn1;
 begin;
 select * from t2 where a in (1,2) order by a for update;
@@ -93,6 +98,47 @@ commit;
 
 select * from t2 order by a;
 
+# ================= CASE 3: three transactions waiting in a cycle =================
+connection conn0;
+alter system set _lcl_op_interval = '5s';
+connection conn1;
+insert into t1 values(3);
+connect (conn3,$OBMYSQL_MS0,$OBMYSQL_USR,$OBMYSQL_PWD,test,$OBMYSQL_PORT);
+
+connection conn1;
+begin;
+select * from t1 where a = 1 for update;
+
+connection conn2;
+begin;
+select * from t1 where a = 2 for update;
+
+connection conn3;
+# Make conn3 the youngest transaction so the expected victim is deterministic.
+sleep 1;
+set ob_trx_lock_timeout = 25000000;
+begin;
+select * from t1 where a = 3 for update;
+
+connection conn1;
+send select * from t1 where a = 2 for update;
+connection conn2;
+send select * from t1 where a = 3 for update;
+connection conn3;
+send select * from t1 where a = 1 for update;
+
+--error 1213
+reap;
+rollback;
+
+connection conn2;
+reap;
+commit;
+connection conn1;
+reap;
+commit;
+disconnect conn3;
+
 --disable_warnings
 connection conn1;
 --error 0,942
@@ -100,3 +146,8 @@ drop table t1;
 --error 0,942
 drop table t2;
 --enable_warnings
+
+connection conn0;
+--disable_query_log
+eval alter system set _lcl_op_interval = '$saved_lcl_interval';
+--enable_query_log

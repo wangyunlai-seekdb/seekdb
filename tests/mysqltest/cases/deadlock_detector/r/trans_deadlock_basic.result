@@ -1,7 +1,7 @@
 set GLOBAL ob_query_timeout = 1000000000000;
 set GLOBAL ob_trx_timeout = 10000000000000;
 set GLOBAL ob_trx_idle_timeout = 10000000000;
-alter system set _lcl_op_interval = '10ms';
+alter system set _lcl_op_interval = '1400ms';
 drop table if exists t1;
 drop table if exists t2;
 set ob_query_timeout = 1000000000;
@@ -10,6 +10,7 @@ set ob_trx_idle_timeout = 1000000000;
 set ob_query_timeout = 1000000000;
 set ob_trx_timeout = 1000000000;
 set ob_trx_idle_timeout = 1000000000;
+set ob_trx_lock_timeout = 25000000;
 create table t1(a int primary key);
 create table t2(a int primary key) partition by hash(a) partitions 4;
 insert into t1 values(1);
@@ -38,6 +39,7 @@ select * from t1 order by a;
 a
 1
 2
+alter system set _lcl_op_interval = '10ms';
 begin;
 select * from t2 where a in (1,2) order by a for update;
 a
@@ -62,5 +64,31 @@ a
 2
 3
 4
+alter system set _lcl_op_interval = '5s';
+insert into t1 values(3);
+begin;
+select * from t1 where a = 1 for update;
+a
+1
+begin;
+select * from t1 where a = 2 for update;
+a
+2
+set ob_trx_lock_timeout = 25000000;
+begin;
+select * from t1 where a = 3 for update;
+a
+3
+select * from t1 where a = 2 for update;
+select * from t1 where a = 3 for update;
+select * from t1 where a = 1 for update;
+ERROR HY000: Deadlock
+rollback;
+a
+3
+commit;
+a
+2
+commit;
 drop table t1;
 drop table t2;

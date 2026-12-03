@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <algorithm>
+#include "lib/time/ob_clock_generator.h"
 #include "rust/config.h"
 #include "ob_lcl_node.h"
 #include "share/rc/ob_server_runtime.h"
@@ -39,8 +41,7 @@ ObLCLNode::ObLCLNode(const UserBinaryKey &user_key,
                      const uint64_t start_delay,
                      const uint32_t count_down_allow_detect,
                      const bool auto_activate_when_detected)
-  :push_state_task_(*this),
-  self_key_(user_key),
+  : self_key_(user_key),
   timeout_ts_(0),
   lclv_(0),
   private_label_(resource_id, priority),
@@ -48,11 +49,12 @@ ObLCLNode::ObLCLNode(const UserBinaryKey &user_key,
   detect_callback_(on_detect_operation),
   collect_callback_(on_collect_operation),
   auto_activate_when_detected_(auto_activate_when_detected),
-  is_timer_task_canceled_(false),
-  is_timer_task_running_(false),
-  lcl_period_(0),
-  last_report_waiting_for_period_(0),
-  last_send_cycle_info_period_(0),
+  next_scan_ts_(INT64_MAX),
+  retired_(false),
+  period_start_ts_(0),
+  phase_width_us_(0),
+  reported_waiting_(false),
+  sent_cycle_info_(false),
   count_down_allow_detect_(count_down_allow_detect),
   lock_(ObLatchIds::DEADLOCK_LOCK)
 {
@@ -61,7 +63,7 @@ ObLCLNode::ObLCLNode(const UserBinaryKey &user_key,
   successfully_constructed_ = detect_callback_.is_valid() &&
                               on_collect_operation.is_valid();
   created_time_ = ObClockGenerator::getRealClock();
-  allow_detect_time_ = created_time_ + start_delay;
+  allow_detect_time_ = created_time_ + std::min<uint64_t>(start_delay, INT64_MAX - created_time_);
   DETECT_LOG_(TRACE, "new detector instance created", PRINT_WRAPPER);
   #undef PRINT_WRAPPER
   ATOMIC_INC(&(ObIDeadLockDetector::total_constructed_count));
@@ -105,52 +107,31 @@ void ObLCLNode::set_timeout(const uint64_t timeout)
   timeout_ts_ = ObClockGenerator::getRealClock() + timeout;
 }
 
-int ObLCLNode::register_timer_task()
+// Scans share wall-clock boundaries even when nodes register at different times.
+static int64_t next_scan_time(int64_t now, int64_t allow_detect_time, int64_t interval)
 {
-  int ret = OB_SUCCESS;
-
-  DETECT_TIME_GUARD(100_ms);
-  if (CLICK() && OB_FAIL(add_self_ref_count_())) {
-    DETECT_LOG_(WARN, "add self ref count failed, interrupt register process", K(*this));
-  } else if (CLICK() && OB_FAIL(register_timer_with_necessary_retry_with_lock_())) {
-    // just register next timer task, do not execute tranmist action
-    DETECT_LOG_(ERROR, "fail to register timer task", K(*this));
-    CLICK();
-    revert_self_ref_count_();
-  } else {
-    DETECT_LOG_(TRACE, "register first timer task successfully", K(*this));
+  constexpr int64_t precision = 10_ms;
+  constexpr int64_t reserve = 1_ms;
+  const int64_t baseline = std::max(now, allow_detect_time);
+  if (interval <= 0 || baseline > INT64_MAX - std::max(interval, reserve) - precision) {
+    return INT64_MAX;
   }
 
-  return ret;
+  const int64_t next_round = baseline - baseline % interval + interval;
+  const int64_t earliest = std::max(next_round, now + reserve);
+  return (earliest + precision - 1) / precision * precision;
 }
 
-void ObLCLNode::unregister_timer_task()
+// A long, aligned scan interval still needs a scan in each of the two LCL phases.
+static int32_t lcl_phase_width_us(int64_t interval)
 {
-  int ret = OB_SUCCESS;
-  int tmp_ret = OB_SUCCESS;
-  bool need_revert_self_ref = false;
-  bool wait_running_task = false;
-  {
-    LockGuard lock_guard(lock_);
-    if (!ATOMIC_LOAD(&is_timer_task_canceled_)) {
-      ATOMIC_STORE(&is_timer_task_canceled_, true);
-      ObTimeWheel &time_wheel = ::oceanbase::share::server_service<::oceanbase::share::detector::ObDeadLockDetectorMgr>()->get_time_wheel();
-      if (OB_SUCCESS == (tmp_ret = time_wheel.cancel(&push_state_task_))) {
-        need_revert_self_ref = true;
-        wait_running_task = ATOMIC_LOAD(&is_timer_task_running_);
-      } else if (OB_TIMER_TASK_HAS_NOT_SCHEDULED != tmp_ret) {
-        DETECT_LOG_(WARN, "cancel detector timer task failed", K(tmp_ret), K(*this));
-      }
-    }
-  }
-  while (wait_running_task && ATOMIC_LOAD(&is_timer_task_running_)) {
-    ob_usleep(1000);
-  }
-  if (need_revert_self_ref) {
-    // The recurring timer owns one detector-map reference. Releasing it must be
-    // the last action because this node may be destroyed here.
-    revert_self_ref_count_();
-  }
+  return static_cast<int32_t>(std::max(MIN_PHASE_WIDTH_US, interval));
+}
+
+int64_t ObLCLNode::schedule_first_scan(int64_t interval)
+{
+  next_scan_ts_ = next_scan_time(ObClockGenerator::getRealClock(), allow_detect_time_, interval);
+  return next_scan_ts_;
 }
 
 void ObLCLNode::dec_count_down_allow_detect()
@@ -163,80 +144,6 @@ void ObLCLNode::dec_count_down_allow_detect()
       cas_failed = (ATOMIC_CAS(&count_down_allow_detect_, cnt, cnt - 1) != cnt);
     }
   } while (cnt > 0 && cas_failed);
-}
-
-int ObLCLNode::register_timer_with_necessary_retry_with_lock_()
-{
-  int ret = OB_SUCCESS;
-  int64_t delay = 0;
-  ObTimeWheel &time_wheel = ::oceanbase::share::server_service<::oceanbase::share::detector::ObDeadLockDetectorMgr>()->get_time_wheel();
-
-  DETECT_TIME_GUARD(100_ms);
-  // timewheel execute timer task without lock's protection
-  // need add ref count for detector here, otherwise may cause task called after detector destroyed
-  LockGuard lock_guard(lock_);// for protecting task_.expected_executed_ts
-  int64_t next_expect_ts = push_state_task_.expected_executed_ts;// last executed ts value, actually
-
-  if (ATOMIC_LOAD(&is_timer_task_canceled_)) {
-    ret = OB_CANCELED;
-  }
-  while (OB_SUCC(ret)) {
-    int64_t cur_ts = ObClockGenerator::getRealClock();
-    int64_t baseline_ts = cur_ts > allow_detect_time_ ? cur_ts : allow_detect_time_;
-    int64_t lcl_op_interval = ::oceanbase::config::_lcl_op_interval();
-    if (lcl_op_interval == 0) {
-      ret = OB_NOT_RUNNING;
-      break;
-    }
-    next_expect_ts = ((baseline_ts / lcl_op_interval) + 1) * lcl_op_interval;
-    delay = next_expect_ts - ObClockGenerator::getRealClock();
-    if (delay < TIMER_SCHEDULE_RESERVE_TIME) {
-      delay = TIMER_SCHEDULE_RESERVE_TIME;
-    }
-    DETECT_LOG_(DEBUG, "delay value is", K(delay), K(*this));
-    ret = time_wheel.schedule(&push_state_task_, delay);
-    // The only condition that could retry; otherwise this would loop forever.
-    if (!(CLICK() && OB_INVALID_ARGUMENT == ret && delay < 0)) {
-      break;
-    }
-  }
-
-  if (OB_SUCCESS != ret) {
-    DETECT_LOG_(WARN, "register next task failed", KR(ret), K(*this));
-  } else {
-    push_state_task_.expected_executed_ts = next_expect_ts;
-  }
-
-  return ret;
-}
-
-int ObLCLNode::add_self_ref_count_()
-{
-  int ret = OB_SUCCESS;
-  ObIDeadLockDetector *p_detector = nullptr;
-
-  DETECT_TIME_GUARD(100_ms);
-  if (CLICK() && OB_FAIL(::oceanbase::share::server_service<::oceanbase::share::detector::ObDeadLockDetectorMgr>()->detector_map_.get(self_key_, p_detector))) {
-    // this may happen when register process not done, but user call unregister
-    DETECT_LOG_(WARN, "get detector from map failed, which not expected", K(*this));
-  } else if (p_detector != this) {
-    // this may happen when register process not done,
-    // but user call unregister and then call register again
-    DETECT_LOG_(WARN, "get detector from map use self_key_, but obj not myself",
-                      K(*this), KP(p_detector));
-    CLICK();
-    ::oceanbase::share::server_service<::oceanbase::share::detector::ObDeadLockDetectorMgr>()->detector_map_.revert(p_detector);
-  } else {
-    // do nothing
-  }
-
-  return ret;
-}
-
-void ObLCLNode::revert_self_ref_count_()
-{
-  DETECT_TIME_GUARD(100_ms);
-  ::oceanbase::share::server_service<::oceanbase::share::detector::ObDeadLockDetectorMgr>()->detector_map_.revert(this);
 }
 
 int ObLCLNode::add_resource_to_list_(const ObDependencyResource &resource,
@@ -450,12 +357,14 @@ int ObLCLNode::get_resource_from_callback_list_(BlockList &blocklist_snapshot,
                               KR(ret), K(resource_array[idx]), K(*this));
           } else if (OB_FAIL(blocklist_snapshot.push_back(resource_array[idx]))) {
             DETECT_LOG_(WARN, "blocklist_snapshot push resource failed", KR(ret), K(*this));
+            return ret;
           }
         }
       }
     }
     if (CLICK() && OB_FAIL(remove_idxs.push_back(need_remove_call_back_flag))) {// push falg anyway
       DETECT_LOG_(WARN, "remove_flag_list push flag failed", KR(ret), K(*this));
+      return ret;
     } else {}
   }
   ret = OB_SUCCESS;
@@ -496,10 +405,13 @@ int ObLCLNode::remove_unuseful_callback_(ObIArray<bool> &remove_idxs)
   return ret;
 }
 
-void ObLCLNode::get_state_snapshot_(BlockList &blocklist_snapshot,
-                                   int64_t &lclv_snapshot,
-                                   ObLCLLabel &public_label_snapshot)
+int ObLCLNode::get_state_snapshot_(BlockList &blocklist_snapshot,
+                                  int64_t &lclv_snapshot,
+                                  ObLCLLabel &public_label_snapshot)
 {
+  if (is_retired_()) {
+    return OB_CANCELED;
+  }
   int ret = OB_SUCCESS;
   ObSEArray<bool, COMMON_BLOCK_SIZE> remove_idxs;
 
@@ -514,20 +426,21 @@ void ObLCLNode::get_state_snapshot_(BlockList &blocklist_snapshot,
     lclv_snapshot = lclv_;
     public_label_snapshot = public_label_;
   }
-  return;
+  return ret;
 }
 
 int ObLCLNode::broadcast_(const BlockList &list,
                           int64_t lclv,
-                          const ObLCLLabel &public_label) {
+                          const ObLCLLabel &public_label,
+                          int64_t send_ts, int32_t phase_width_us) {
   int ret = OB_SUCCESS;
   DETECT_TIME_GUARD(100_ms);
-  for (int64_t idx = 0; idx < list.count() && OB_SUCC(ret); ++idx) {
+  for (int64_t idx = 0; idx < list.count() && OB_SUCC(ret) && !is_retired_(); ++idx) {
     if (OB_FAIL(::oceanbase::share::server_service<::oceanbase::share::detector::ObDeadLockDetectorMgr>()->post_lcl_state_(
             list.at(idx).get_user_key(),
             lclv,
             public_label,
-            ObClockGenerator::getRealClock()))) {
+            send_ts, phase_width_us))) {
       DETECT_LOG_(WARN, "enqueue local lcl state failed",
                   KR(ret), K(list.at(idx)), K(lclv), K(public_label), K(*this));
     }
@@ -538,22 +451,28 @@ int ObLCLNode::broadcast_(const BlockList &list,
 
 int ObLCLNode::process_lcl_state(const int64_t lclv,
                                  const ObLCLLabel &label,
-                                 const int64_t send_ts)
+                                 const int64_t send_ts, int32_t send_phase_width_us)
 {
   #define PRINT_WRAPPER KR(ret), K(*this), K(lclv), K(label), K(send_ts)
   int ret = OB_SUCCESS;
   bool detected_flag = false;
+  bool forward_state = false;
   int64_t lclv_snapshot = INVALID_VALUE;
   ObLCLLabel public_label_snapshot;
   BlockList blocklist_snapshot;
 
   DETECT_TIME_GUARD(100_ms);
-  update_lcl_period_if_necessary_with_lock_();
+  const int64_t interval = config::_lcl_op_interval();
+  const int32_t phase_width = lcl_phase_width_us(interval);
+  const int64_t current_ts = ObClockGenerator::getRealClock();
+  if (interval == 0 || !refresh_lcl_period_(current_ts, phase_width) || send_phase_width_us != phase_width) {
+    return OB_SUCCESS;
+  }
   CLICK();
-  const int64_t current_ts = ObClockGenerator::getClock();
-  if (CLICK() && !if_phase_match_(current_ts, send_ts)) {
+  const int64_t current_phase = current_ts / phase_width;
+  if (current_phase != send_ts / phase_width) {
     int64_t diff = current_ts - send_ts;
-    if (diff > PHASE_TIME / 3) {
+    if (diff > phase_width / 3) {
       DETECT_LOG_(WARN, "phase not match", K(diff), K(current_ts), K(*this));
     }
   } else {
@@ -561,69 +480,73 @@ int ObLCLNode::process_lcl_state(const int64_t lclv,
       CLICK();
       LockGuard guard(lock_);
       CLICK();
-      if ((current_ts / PHASE_TIME) % 2 == 0) {// LCLP
-        if (CLICK() && OB_SUCC(process_lclp_state_(lclv))) {
-          CLICK();
-          (void)get_state_snapshot_(blocklist_snapshot, lclv_snapshot, public_label_snapshot);
-        }
+      if (current_phase % 2 == 0) {// LCLP
+        process_lclp_state_(lclv);
       } else {// LCLS
-        if (CLICK() && OB_SUCC(process_lcls_state_(lclv, label, detected_flag))) {
-          CLICK();
-          (void)get_state_snapshot_(blocklist_snapshot, lclv_snapshot, public_label_snapshot);
+        bool state_changed = false;
+        if (CLICK() && OB_SUCCESS == process_lcls_state_(lclv, label, detected_flag, state_changed)
+            && state_changed && current_ts >= allow_detect_time_
+            && ATOMIC_LOAD(&count_down_allow_detect_) == 0) {
+          ret = get_state_snapshot_(blocklist_snapshot, lclv_snapshot, public_label_snapshot);
+          forward_state = ret == OB_SUCCESS;
         }
       }
-      ret = OB_SUCCESS;
     }
-    if (detected_flag) {
+    if (detected_flag && !is_retired_()) {
       CLICK();
       ObDeadLockCycleInfo cycle_info;
       cycle_info.set_dest_key(self_key_);
-      if (OB_FAIL(::oceanbase::share::server_service<::oceanbase::share::detector::ObDeadLockDetectorMgr>()->post_cycle_info_(cycle_info))) {
+      const int cycle_ret = share::server_service<ObDeadLockDetectorMgr>()->post_cycle_info_(cycle_info);
+      if (cycle_ret != OB_SUCCESS) {
+        ret = cycle_ret;
         DETECT_LOG_(WARN, "enqueue initial deadlock cycle info failed",
                     KR(ret), K(cycle_info), K(*this));
       }
     }
+    if (forward_state && OB_SUCC(ret)) {
+      // Forward the original timestamp so later hops can reject a previous phase.
+      ret = broadcast_(blocklist_snapshot, lclv_snapshot, public_label_snapshot, send_ts, send_phase_width_us);
+    }
   }
 
-  return ret;
+  return ret == OB_CANCELED ? OB_SUCCESS : ret;
   #undef PRINT_WRAPPER
 }
 
-int ObLCLNode::process_lclp_state_(const int64_t lclv)
+void ObLCLNode::process_lclp_state_(const int64_t lclv)
 {
-  int ret = OB_SUCCESS;
-
   DETECT_TIME_GUARD(100_ms);
   if (lclv + 1 > lclv_) {
     lclv_ = lclv + 1;
   }
-  return ret;
 }
 
 int ObLCLNode::process_lcls_state_(const int64_t lclv,
                                    const ObLCLLabel &label,
-                                   bool &detected_flag)
+                                   bool &detected_flag, bool &state_changed)
 {
   int ret = OB_SUCCESS;
 
   DETECT_TIME_GUARD(100_ms);
+  state_changed = false;
   if (lclv >= lclv_) {
+    state_changed = lclv > lclv_;
     lclv_ = lclv;
-    if (lclv == lclv_ &&
-        label == private_label_) {
-      if (last_send_cycle_info_period_ == lcl_period_) {
+    if (label == private_label_) {
+      if (sent_cycle_info_) {
         ret = OB_EAGAIN;
-        if (REACH_TIME_INTERVAL(PHASE_TIME)) {
+        if (REACH_TIME_INTERVAL(phase_width_us_)) {
           DETECT_LOG_(INFO, "cycle info has been sent in this period, giving up this time",
                             K(lclv), K(label), K(*this));
         }
       } else {
         DETECT_LOG_(INFO, "detect cycle", K(lclv), K(label), K(*this));
-        last_send_cycle_info_period_ = lcl_period_;
+        sent_cycle_info_ = true;
         detected_flag = true;
       }
     } else if (label < public_label_) {
       public_label_ = label;
+      state_changed = true;
     }
   }
   return ret;
@@ -631,6 +554,9 @@ int ObLCLNode::process_lcls_state_(const int64_t lclv,
 
 int ObLCLNode::process_cycle_info(const ObDeadLockCycleInfo &cycle_info)
 {
+  if (is_retired_()) {
+    return OB_SUCCESS;
+  }
   CHECK_ARGS(cycle_info);
   #define PRINT_WRAPPER KR(ret), K(*this), K(cycle_info_copy)
   int ret = OB_SUCCESS;
@@ -652,6 +578,8 @@ int ObLCLNode::process_cycle_info(const ObDeadLockCycleInfo &cycle_info)
       DETECT_LOG_(INFO, "cycle collection done", PRINT_WRAPPER);
       CLICK();
       (void) ObDeadLockInnerTableService::insert_all(collected_info);
+    } else if (is_retired_()) {
+      return OB_SUCCESS;
     } else if (CLICK() && check_dead_loop_with_lock_(collected_info)) {
       DETECT_LOG_(INFO, "cycle info looped, drop it", PRINT_WRAPPER);
     } else if (CLICK() && OB_FAIL(generate_event_id_with_lock_(collected_info, event_id))) {
@@ -683,6 +611,9 @@ int ObLCLNode::check_and_process_complete_cycle_(
     } else {
       CLICK();
       LockGuard guard(lock_);
+      if (is_retired_()) {
+        return OB_CANCELED;
+      }
       if (CLICK() && OB_FAIL(detect_callback_(collected_info, 0))) {
         DETECT_LOG(WARN, "execute user call back failed", K(*this));
       } else {
@@ -769,6 +700,9 @@ bool ObLCLNode::check_dead_loop_with_lock_(const ObIArray<ObDetectorInnerReportI
 int ObLCLNode::append_report_info_(ObDeadLockCycleInfo &cycle_info,
                                    const uint64_t event_id)
 {
+  if (is_retired_()) {
+    return OB_SUCCESS;
+  }
   int ret = OB_SUCCESS;
   ObDetectorInnerReportInfo inner_report_info;
   ObDetectorUserReportInfo user_report_info;
@@ -806,14 +740,15 @@ int ObLCLNode::broadcast_cycle_info_(ObDeadLockCycleInfo &cycle_info)
 
   DETECT_TIME_GUARD(100_ms);
   {
-    int64_t unused_1;
-    ObLCLLabel uneused_2;
+    int64_t unused_level;
+    ObLCLLabel unused_label;
     LockGuard guard(lock_);
-    block_list_copy.assign(block_list_);
-    get_state_snapshot_(block_list_copy, unused_1, uneused_2);
+    if (OB_FAIL(get_state_snapshot_(block_list_copy, unused_level, unused_label))) {
+      return ret == OB_CANCELED ? OB_SUCCESS : ret;
+    }
   }
   CLICK();
-  for (int64_t idx = 0; idx < block_list_copy.count() && OB_SUCC(ret); ++idx) {
+  for (int64_t idx = 0; idx < block_list_copy.count() && OB_SUCC(ret) && !is_retired_(); ++idx) {
     cycle_info.set_dest_key(block_list_copy.at(idx).get_user_key());
     if (CLICK() &&
         OB_FAIL(::oceanbase::share::server_service<::oceanbase::share::detector::ObDeadLockDetectorMgr>()->post_cycle_info_(cycle_info))) {
@@ -823,7 +758,7 @@ int ObLCLNode::broadcast_cycle_info_(ObDeadLockCycleInfo &cycle_info)
   return ret;
 }
 
-int ObLCLNode::push_state_to_downstreams_with_lock_()
+int ObLCLNode::push_state_to_downstreams_with_lock_(int64_t send_ts, int32_t phase_width_us)
 {
   int ret = OB_SUCCESS;
   int64_t lclv_snapshot = INVALID_VALUE;
@@ -834,7 +769,9 @@ int ObLCLNode::push_state_to_downstreams_with_lock_()
   {
     LockGuard guard(lock_);
     CLICK();
-    get_state_snapshot_(blocklist_snapshot, lclv_snapshot, public_label_snapshot);
+    if (OB_FAIL(get_state_snapshot_(blocklist_snapshot, lclv_snapshot, public_label_snapshot))) {
+      return ret == OB_CANCELED ? OB_SUCCESS : ret;
+    }
   }
 
   CLICK();
@@ -842,21 +779,22 @@ int ObLCLNode::push_state_to_downstreams_with_lock_()
     DETECT_LOG_(INFO, "not allow do detect cause count_down_allow_detect_ is not dec to 0 yet",
                       K(blocklist_snapshot), K(lclv_snapshot), K(public_label_snapshot),
                       K(*this));
-  } else if (OB_FAIL(broadcast_(blocklist_snapshot, lclv_snapshot, public_label_snapshot))) {
+  } else if (OB_FAIL(broadcast_(blocklist_snapshot, lclv_snapshot, public_label_snapshot,
+                                send_ts, phase_width_us))) {
     DETECT_LOG_(WARN, "boardcast failed",
                       K(blocklist_snapshot), K(lclv_snapshot), K(public_label_snapshot),
                       K(*this));
-  } else if (lcl_period_ > last_report_waiting_for_period_) {
+  } else if (!reported_waiting_) {
     LockGuard guard(lock_);
-    last_report_waiting_for_period_ = lcl_period_;
+    reported_waiting_ = true;
     if (blocklist_snapshot.empty()) {
-      DETECT_LOG_(WARN, "not waiting", K(*this), K_(last_report_waiting_for_period));
+      DETECT_LOG_(WARN, "not waiting", K(*this), K_(period_start_ts));
     } else {
       DETECT_LOG_(INFO, "waiting for", K_(self_key), K(blocklist_snapshot), KPC(this));
     }
 
     if (!parent_list_.empty()) {
-      for (int64_t idx = 0; idx < parent_list_.count(); ++idx) {
+      for (int64_t idx = 0; idx < parent_list_.count() && !is_retired_(); ++idx) {
         if (OB_FAIL(::oceanbase::share::server_service<::oceanbase::share::detector::ObDeadLockDetectorMgr>()->post_parent_notification_(
                 parent_list_.at(idx).get_user_key(), self_key_))) {
           DETECT_LOG_(WARN, "enqueue parent notification failed",
@@ -869,94 +807,86 @@ int ObLCLNode::push_state_to_downstreams_with_lock_()
   return ret;
 }
 
-void ObLCLNode::update_lcl_period_if_necessary_with_lock_()
+void ObLCLNode::unregister_self_()
+{
+  int ret = share::server_service<ObDeadLockDetectorMgr>()->unregister_key_(self_key_, this);
+  if (ret != OB_SUCCESS && ret != OB_ENTRY_NOT_EXIST) {
+    DETECT_LOG_(WARN, "unregister detector failed", KR(ret), K(*this));
+  }
+}
+
+bool ObLCLNode::refresh_lcl_period_(int64_t now, int32_t phase_width_us)
 {
   int ret = OB_SUCCESS;
   DETECT_TIME_GUARD(10_ms);
-  int64_t current_ts = ObClockGenerator::getRealClock();
-  int64_t new_period_ = current_ts / PERIOD;
-  int64_t timeout_ts = 0;
-
   {
     LockGuard guard(lock_);
-    timeout_ts = timeout_ts_;
-    if (new_period_ > lcl_period_) {
-      lcl_period_ = new_period_;
-      public_label_ = private_label_;
+    if (is_retired_()) {
+      return false;
     }
-  }
-  if (timeout_ts != 0 && ObClockGenerator::getRealClock() > timeout_ts) {
-    if (OB_FAIL(::oceanbase::share::server_service<::oceanbase::share::detector::ObDeadLockDetectorMgr>()->unregister_key_(self_key_))) {
-      DETECT_LOG_(WARN, "fail to gc lcl node", K(*this), KR(ret), K(timeout_ts));
-    }
-  }
-}
-
-bool ObLCLNode::if_phase_match_(const int64_t ts,
-                                const int64_t send_ts) {
-  bool ret = true;
-  int64_t my_phase = ts / PHASE_TIME;
-  int64_t state_phase = send_ts / PHASE_TIME;
-
-  DETECT_TIME_GUARD(10_ms);
-  if (my_phase != state_phase) {
-    ret = false;
-  }
-  return ret;
-}
-
-ObLCLNode::PushStateTask::PushStateTask(ObLCLNode &node) : expected_executed_ts(0), lcl_node_(node) {}
-
-void ObLCLNode::PushStateTask::runTimerTask()
-{
-  int ret = OB_SUCCESS;
-  int tmp_ret = OB_SUCCESS;
-  bool need_revert_self_ref = false;
-  const int64_t current_ts = ObClockGenerator::getRealClock();
-  ATOMIC_STORE(&lcl_node_.is_timer_task_running_, true);
-
-  DETECT_TIME_GUARD(100_ms);
-  int64_t warn_threshold_ts = lcl_node_.timeout_ts_ ?
-                              lcl_node_.timeout_ts_ + 10_min :
-                              lcl_node_.created_time_ + 1_hour;
-  if (current_ts > warn_threshold_ts) {
-    DETECT_LOG(WARN, "long lived lcl node, maybe leaked", K(*this));
-  }
-  if (false == ATOMIC_LOAD(&lcl_node_.is_timer_task_canceled_)) {
-    if (expected_executed_ts > current_ts) {
-      DETECT_LOG(WARN, "schedule error", K(current_ts), K(expected_executed_ts));
-    } else if (current_ts - expected_executed_ts > 100 * 1000) {// 100ms
-      if (REACH_TIME_INTERVAL(100 * 1000)) {// 100ms
-        DETECT_LOG(WARN, "task scheduled out of range", K(current_ts), K(expected_executed_ts));
+    const uint64_t current_us = static_cast<uint64_t>(now);
+    if ((timeout_ts_ == 0 && now - created_time_ > static_cast<int64_t>(1_hour))
+        || (timeout_ts_ > 0 && current_us > timeout_ts_ && current_us - timeout_ts_ > 10_min)) {
+      if (REACH_TIME_INTERVAL(1_min)) {
+        DETECT_LOG_(WARN, "long lived lcl node, maybe leaked", K(*this));
       }
     }
-    
-    CLICK();
-    (void)lcl_node_.update_lcl_period_if_necessary_with_lock_();
-
-    if (CLICK() && OB_TMP_FAIL(lcl_node_.push_state_to_downstreams_with_lock_())) {
-      DETECT_LOG(WARN, "push state to downstreams failed",
-                     K(tmp_ret), K(current_ts), K(expected_executed_ts), K(*this));
+    if (timeout_ts_ == 0 || current_us <= timeout_ts_) {
+      const int64_t period_us = 2LL * phase_width_us;
+      const int64_t period_start = now - now % period_us;
+      if (period_start != period_start_ts_ || phase_width_us != phase_width_us_) {
+        period_start_ts_ = period_start;
+        phase_width_us_ = phase_width_us;
+        public_label_ = private_label_;
+        reported_waiting_ = false;
+        sent_cycle_info_ = false;
+      }
+      return true;
     }
-
-    if (CLICK() && OB_TMP_FAIL(lcl_node_.register_timer_with_necessary_retry_with_lock_())) {
-      DETECT_LOG(ERROR, "register timer task with retry failed", K(tmp_ret), K(*this));
-      need_revert_self_ref = !is_scheduled();
-    } else {}
-  } else {
-    need_revert_self_ref = true;
+    // Serialize expiration with timeout extensions. The caller holds a map reference.
+    retire();
   }
-  ATOMIC_STORE(&lcl_node_.is_timer_task_running_, false);
-  if (need_revert_self_ref) {
-    // May destroy lcl_node_; keep this as the last action of the callback.
-    lcl_node_.revert_self_ref_count_();
-  }
+  unregister_self_();
+  return false;
 }
 
-uint64_t ObLCLNode::PushStateTask::hash() const
+int64_t ObLCLNode::scan_if_due(int64_t now)
 {
-  uint64_t id = lcl_node_.private_label_.get_id();
-  return murmurhash(&id, sizeof(id), 0);
+  int ret = OB_SUCCESS;
+  if (is_retired_()) {
+    return INT64_MAX;
+  }
+  if (now < next_scan_ts_) {
+    return next_scan_ts_;
+  }
+
+  DETECT_TIME_GUARD(100_ms);
+  const int64_t current_ts = ObClockGenerator::getRealClock();
+  if (current_ts < next_scan_ts_) {
+    return next_scan_ts_;
+  }
+  if (current_ts - next_scan_ts_ > static_cast<int64_t>(100_ms) && REACH_TIME_INTERVAL(100_ms)) {
+    DETECT_LOG_(WARN, "detector scan delayed", K(current_ts), K_(next_scan_ts), K(*this));
+  }
+
+  const int64_t interval = config::_lcl_op_interval();
+  if (interval == 0) {
+    retire();
+    unregister_self_();
+    return INT64_MAX;
+  }
+  const int32_t phase_width = lcl_phase_width_us(interval);
+  if (!refresh_lcl_period_(current_ts, phase_width)) {
+    return INT64_MAX;
+  }
+  if (OB_FAIL(push_state_to_downstreams_with_lock_(current_ts, phase_width))) {
+    DETECT_LOG_(WARN, "push state to downstreams failed", KR(ret), K(*this));
+  }
+  if (is_retired_()) {
+    return INT64_MAX;
+  }
+  next_scan_ts_ = next_scan_time(current_ts, allow_detect_time_, interval);
+  return next_scan_ts_;
 }
 
 }
