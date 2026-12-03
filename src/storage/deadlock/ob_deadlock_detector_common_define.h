@@ -46,6 +46,8 @@ typedef common::ObFunction<int(const common::ObIArray<ObDetectorInnerReportInfo>
 typedef common::ObFunction<int(ObIArray<ObDependencyResource>&,bool&)> BlockCallBack;
 typedef common::ObFunction<int(ObDetectorUserReportInfo&)> CollectCallBack;
 
+enum class DetectorKind : uint8_t { REGISTERED, SYNTHETIC_PARENT };
+
 class ObIDeadLockDetector : public common::LinkHashValue<UserBinaryKey>
 {
 public:
@@ -55,6 +57,7 @@ public:
   virtual ~ObIDeadLockDetector() {};
 public:
   virtual int add_parent(const ObDependencyResource &) = 0;
+  virtual bool has_parent(const UserBinaryKey &parent_key) const = 0;
   virtual void set_timeout(const uint64_t timeout) = 0;
   // The manager schedules the first scan before publishing the node. Subsequent
   // scans run on the local worker with a map reference and return its next deadline.

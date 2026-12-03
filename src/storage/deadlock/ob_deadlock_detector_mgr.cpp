@@ -204,6 +204,7 @@ int ObDeadLockDetectorMgr::InnerAllocHandle::InnerFactory::create(const UserBina
                                                                   const uint64_t start_delay,
                                                                   const uint32_t count_down_allow_detect,
                                                                   const bool auto_activate_when_detected,
+                                                                  DetectorKind kind,
                                                                   ObIDeadLockDetector *&p_detector)
 {
   int ret = OB_SUCCESS;
@@ -226,7 +227,8 @@ int ObDeadLockDetectorMgr::InnerAllocHandle::InnerFactory::create(const UserBina
                                             priority,
                                             start_delay,
                                             count_down_allow_detect,
-                                            auto_activate_when_detected);
+                                            auto_activate_when_detected,
+                                            kind);
     if (false == static_cast<ObLCLNode*>(p_detector)->
                  is_successfully_constructed()) {
       ret = OB_INIT_FAIL;
@@ -489,6 +491,20 @@ int ObDeadLockDetectorMgr::process_cycle_info_(const ObDeadLockCycleInfo &cycle_
   #undef PRINT_WRAPPER
 }
 
+int ObDeadLockDetectorMgr::child_has_parent_(const UserBinaryKey &child_key,
+                                             const UserBinaryKey &parent_key, bool &has_parent)
+{
+  DetectorRefGuard child;
+  int ret = get_detector_(child_key, child);
+  has_parent = false;
+  if (ret == OB_ENTRY_NOT_EXIST) {
+    ret = OB_SUCCESS;
+  } else if (OB_SUCC(ret)) {
+    has_parent = child.get_detector()->has_parent(parent_key);
+  }
+  return ret;
+}
+
 int ObDeadLockDetectorMgr::process_parent_notification_(const UserBinaryKey &parent_key,
                                                         const UserBinaryKey &child_key)
 {
@@ -500,6 +516,13 @@ int ObDeadLockDetectorMgr::process_parent_notification_(const UserBinaryKey &par
 
   const UserBinaryKey &binary_key = parent_key;
   ObDependencyResource resource(child_key);
+  bool has_parent = false;
+  if (OB_FAIL(child_has_parent_(child_key, parent_key, has_parent))) {
+    DETECT_LOG(WARN, "get child detector failed", PRINT_WRAPPER);
+    return ret;
+  } else if (!has_parent) {
+    return OB_SUCCESS;
+  }
   if (common::OB_SUCCESS == (ret = detector_map_.get(binary_key, p_detector))) {
     if (OB_FAIL(p_detector->block(resource))) {
       if (OB_ENTRY_EXIST == ret) {
@@ -540,9 +563,9 @@ int ObDeadLockDetectorMgr::process_parent_notification_(const UserBinaryKey &par
                                                             0,
                                                             0,
                                                             true,
+                                                            DetectorKind::SYNTHETIC_PARENT,
                                                             p_detector))) {
     } else {
-      p_detector->set_timeout(10_s);
       if (OB_FAIL(p_detector->block(resource)) || OB_FAIL(publish_detector_(binary_key, p_detector))) {
         inner_alloc_handle_.inner_factory_.release(p_detector);
       }

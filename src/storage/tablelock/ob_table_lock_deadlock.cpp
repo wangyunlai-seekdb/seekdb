@@ -253,10 +253,16 @@ int ObTableLockDeadlockDetectorHelper::unregister_trans_lock_part(
     const ObTransLockPartID &tx_lock_part_id)
 {
   int ret = OB_SUCCESS;
-  if (ObDeadLockDetectorMgr::is_deadlock_enabled()) {
-    if (OB_UNLIKELY(!tx_lock_part_id.is_valid())) {
-      ret = OB_INVALID_ARGUMENT;
-    } else if (OB_FAIL(::oceanbase::share::server_service<::oceanbase::share::detector::ObDeadLockDetectorMgr>()->unregister_key(tx_lock_part_id))) {
+  auto *mgr = share::server_service<ObDeadLockDetectorMgr>();
+  if (OB_UNLIKELY(!tx_lock_part_id.is_valid())) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (OB_ISNULL(mgr)) {
+    ret = OB_NOT_INIT;
+  } else {
+    // Detection can be disabled after the wait registered its lock part.
+    ret = mgr->unregister_key(tx_lock_part_id);
+    if (ret == OB_ENTRY_NOT_EXIST) {
+      ret = OB_SUCCESS;
     }
   }
   return ret;

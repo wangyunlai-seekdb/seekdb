@@ -33,6 +33,8 @@ using namespace common;
 
 TLOCAL(bool, Holding_lock::holding_lock_) = false;
 
+static constexpr int64_t PARENT_CHILD_CHECK_INTERVAL = 10_s;
+
 ObLCLNode::ObLCLNode(const UserBinaryKey &user_key,
                      const uint64_t resource_id,
                      const DetectCallBack &on_detect_operation,
@@ -40,7 +42,8 @@ ObLCLNode::ObLCLNode(const UserBinaryKey &user_key,
                      const ObDetectorPriority &priority,
                      const uint64_t start_delay,
                      const uint32_t count_down_allow_detect,
-                     const bool auto_activate_when_detected)
+                     const bool auto_activate_when_detected,
+                     DetectorKind kind)
   : self_key_(user_key),
   timeout_ts_(0),
   lclv_(0),
@@ -49,6 +52,7 @@ ObLCLNode::ObLCLNode(const UserBinaryKey &user_key,
   detect_callback_(on_detect_operation),
   collect_callback_(on_collect_operation),
   auto_activate_when_detected_(auto_activate_when_detected),
+  is_synthetic_parent_(kind == DetectorKind::SYNTHETIC_PARENT),
   next_scan_ts_(INT64_MAX),
   retired_(false),
   period_start_ts_(0),
@@ -64,6 +68,7 @@ ObLCLNode::ObLCLNode(const UserBinaryKey &user_key,
                               on_collect_operation.is_valid();
   created_time_ = ObClockGenerator::getRealClock();
   allow_detect_time_ = created_time_ + std::min<uint64_t>(start_delay, INT64_MAX - created_time_);
+  next_child_check_ts_ = created_time_ + PARENT_CHILD_CHECK_INTERVAL;
   DETECT_LOG_(TRACE, "new detector instance created", PRINT_WRAPPER);
   #undef PRINT_WRAPPER
   ATOMIC_INC(&(ObIDeadLockDetector::total_constructed_count));
@@ -99,6 +104,19 @@ int ObLCLNode::add_parent(const ObDependencyResource &parent)
   }
 
   return ret;
+}
+
+bool ObLCLNode::has_parent(const UserBinaryKey &parent_key) const
+{
+  LockGuard guard(lock_);
+  if (!is_retired_()) {
+    for (int64_t i = 0; i < parent_list_.count(); ++i) {
+      if (parent_list_.at(i).get_user_key() == parent_key) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 void ObLCLNode::set_timeout(const uint64_t timeout)
@@ -815,23 +833,51 @@ void ObLCLNode::unregister_self_()
   }
 }
 
+void ObLCLNode::prune_inactive_children_()
+{
+  int ret = OB_SUCCESS;
+  ObSEArray<ObDependencyResource, 1> children;
+  if (OB_FAIL(get_block_list(children))) {
+    return;
+  }
+  for (int64_t i = children.count() - 1; i >= 0; --i) {
+    const ObDependencyResource &child = children.at(i);
+    bool has_parent = false;
+    if (OB_FAIL(share::server_service<ObDeadLockDetectorMgr>()->child_has_parent_(
+          child.get_user_key(), self_key_, has_parent))) {
+      DETECT_LOG_(WARN, "check child detector failed", KR(ret), K(child), K_(self_key));
+    } else if (!has_parent) {
+      LockGuard guard(lock_);
+      // Foreground operations may have replaced the list while we checked the child.
+      if (i < block_list_.count() && block_list_.at(i) == child && OB_FAIL(block_list_.remove(i))) {
+        DETECT_LOG_(WARN, "remove inactive child failed", KR(ret), K(child), K_(self_key));
+      }
+    }
+  }
+}
+
 bool ObLCLNode::refresh_lcl_period_(int64_t now, int32_t phase_width_us)
 {
   int ret = OB_SUCCESS;
   DETECT_TIME_GUARD(10_ms);
+  const bool check_children = is_synthetic_parent_ && now >= next_child_check_ts_;
+  if (check_children && !is_retired_()) {
+    next_child_check_ts_ = now + PARENT_CHILD_CHECK_INTERVAL;
+    prune_inactive_children_();
+  }
   {
     LockGuard guard(lock_);
     if (is_retired_()) {
       return false;
     }
     const uint64_t current_us = static_cast<uint64_t>(now);
-    if ((timeout_ts_ == 0 && now - created_time_ > static_cast<int64_t>(1_hour))
+    if ((!is_synthetic_parent_ && timeout_ts_ == 0 && now - created_time_ > static_cast<int64_t>(1_hour))
         || (timeout_ts_ > 0 && current_us > timeout_ts_ && current_us - timeout_ts_ > 10_min)) {
       if (REACH_TIME_INTERVAL(1_min)) {
         DETECT_LOG_(WARN, "long lived lcl node, maybe leaked", K(*this));
       }
     }
-    if (timeout_ts_ == 0 || current_us <= timeout_ts_) {
+    if ((timeout_ts_ == 0 || current_us <= timeout_ts_) && (!check_children || !block_list_.empty())) {
       const int64_t period_us = 2LL * phase_width_us;
       const int64_t period_start = now - now % period_us;
       if (period_start != period_start_ts_ || phase_width_us != phase_width_us_) {

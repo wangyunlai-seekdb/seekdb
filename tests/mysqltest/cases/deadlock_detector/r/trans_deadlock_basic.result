@@ -90,5 +90,18 @@ commit;
 a
 2
 commit;
+alter system set enable_lock_priority = true;
+create table trans_deadlock_gate(a int primary key);
+set ob_query_timeout = 45000000, ob_trx_lock_timeout = 45000000;
+set ob_query_timeout = 45000000, ob_trx_lock_timeout = 45000000;
+lock tables test.trans_deadlock_gate write;
+lock tables t1 write, trans_deadlock_gate write, t2 write;
+lock tables t2 write, t1 write;
+unlock tables;
+unlock tables;
+unlock tables;
+drop table trans_deadlock_gate;
 drop table t1;
 drop table t2;
+table_lock_cycle_resolved
+1

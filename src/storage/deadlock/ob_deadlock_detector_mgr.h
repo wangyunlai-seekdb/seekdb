@@ -153,6 +153,7 @@ private:
   int process_cycle_info_(const ObDeadLockCycleInfo &cycle_info);
   int process_parent_notification_(const UserBinaryKey &parent_key,
                                    const UserBinaryKey &child_key);
+  int child_has_parent_(const UserBinaryKey &child_key, const UserBinaryKey &parent_key, bool &has_parent);
   int check_and_report_cycle_(const ObDeadLockCycleInfo &cycle_info);
   uint64_t calculate_cycle_hash_(const ObDeadLockCycleInfo &cycle_info);
   int check_and_record_cycle_hash_(const uint64_t hash);
@@ -174,6 +175,7 @@ private:
                  const uint64_t start_delay,
                  const uint32_t count_down_allow_detect,
                  const bool auto_activate_when_detected,
+                 DetectorKind kind,
                  ObIDeadLockDetector *&p_detector);
       void release(ObIDeadLockDetector *p_detector);
       static uint64_t create_count_;
@@ -262,6 +264,7 @@ int ObDeadLockDetectorMgr::register_key(const KeyType &key,
                                                           start_delay,
                                                           count_down_allow_detect,
                                                           auto_activate_when_detected,
+                                                          DetectorKind::REGISTERED,
                                                           p_detector))) {
     } else if (OB_FAIL(publish_detector_(binary_key, p_detector))) {
       inner_alloc_handle_.inner_factory_.release(p_detector);

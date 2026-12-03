@@ -95,10 +95,12 @@ public:
             const ObDetectorPriority &priority,
             const uint64_t start_delay,
             const uint32_t count_down_allow_detect,
-            const bool auto_activate_when_detected);
+            const bool auto_activate_when_detected,
+            DetectorKind kind);
   ~ObLCLNode();
 public:
   int add_parent(const ObDependencyResource &parent) override;
+  bool has_parent(const UserBinaryKey &parent_key) const override;
   void set_timeout(const uint64_t timeout) override;
   int64_t schedule_first_scan(int64_t interval) override;
   int64_t scan_if_due(int64_t now) override;
@@ -123,7 +125,7 @@ public:
                         const int64_t send_ts, int32_t phase_width_us) override;
   TO_STRING_KV(KP(this), K_(self_key), KTIME_(timeout_ts), K_(lclv), K_(private_label),
                K_(public_label), K_(detect_callback),
-               K_(auto_activate_when_detected), KTIME_(created_time), KTIME_(allow_detect_time),
+               K_(auto_activate_when_detected), K_(is_synthetic_parent), KTIME_(created_time), KTIME_(allow_detect_time),
                K(ATOMIC_LOAD(&retired_)), K_(block_list), K_(parent_list),
                KTIME_(period_start_ts), K_(phase_width_us), K_(sent_cycle_info), K(block_callback_list_.count()),
                K(ATOMIC_LOAD(&count_down_allow_detect_)))
@@ -149,6 +151,7 @@ private:
   bool if_self_has_lowest_priority_(const common::ObIArray<ObDetectorInnerReportInfo>&);
   int append_report_info_(ObDeadLockCycleInfo &, const uint64_t);
   bool refresh_lcl_period_(int64_t now, int32_t phase_width_us);
+  void prune_inactive_children_();
   int broadcast_(const BlockList &, int64_t, const ObLCLLabel &, int64_t send_ts, int32_t phase_width_us);
   int broadcast_cycle_info_(ObDeadLockCycleInfo &);
   // for debug
@@ -162,10 +165,12 @@ private:
   DetectCallBack detect_callback_;
   CollectCallBack collect_callback_;
   bool auto_activate_when_detected_;
+  const bool is_synthetic_parent_;
   int64_t created_time_;
   int64_t allow_detect_time_;
   // Only the local worker reads or writes the deadline after map insertion.
   int64_t next_scan_ts_;
+  int64_t next_child_check_ts_;
   bool retired_;
   BlockList block_list_;
   ParentList parent_list_;

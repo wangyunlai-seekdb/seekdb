@@ -139,8 +139,57 @@ reap;
 commit;
 disconnect conn3;
 
+# ================= CASE 4: table lock deadlock across parent expiration =================
+connection conn0;
+let $saved_lock_priority = `SELECT value FROM oceanbase.__all_virtual_sys_parameter_stat WHERE name = 'enable_lock_priority' LIMIT 1`;
+alter system set enable_lock_priority = true;
+connection conn1;
+create table trans_deadlock_gate(a int primary key);
+set ob_query_timeout = 45000000, ob_trx_lock_timeout = 45000000;
+connection conn2;
+set ob_query_timeout = 45000000, ob_trx_lock_timeout = 45000000;
+
+connection conn0;
+let $test_db = `SELECT database_id FROM oceanbase.__all_database WHERE database_name = 'test'`;
+let $gate_id = `SELECT table_id FROM oceanbase.__all_table WHERE database_id = $test_db AND table_name = 'trans_deadlock_gate'`;
+let $t1_id = `SELECT table_id FROM oceanbase.__all_table WHERE database_id = $test_db AND table_name = 't1'`;
+lock tables test.trans_deadlock_gate write;
+connection conn1;
+send lock tables t1 write, trans_deadlock_gate write, t2 write;
+connection conn0;
+# conn1 holds t1 and is waiting for the gate. conn2 can now take t2.
+let $wait_condition = SELECT COUNT(*) > 0 FROM oceanbase.__all_virtual_obj_lock WHERE obj_type = 'TABLE' AND obj_id = $gate_id AND wait_seq > 0;
+--source include/wait_condition.inc
+connection conn2;
+send lock tables t2 write, t1 write;
+connection conn0;
+let $wait_condition = SELECT COUNT(*) > 0 FROM oceanbase.__all_virtual_obj_lock WHERE obj_type = 'TABLE' AND obj_id = $t1_id AND wait_seq > 0;
+--source include/wait_condition.inc
+let $waiting_tx = `SELECT MAX(create_trans_id) FROM oceanbase.__all_virtual_obj_lock WHERE obj_type = 'TABLE' AND obj_id = $t1_id AND wait_seq > 0`;
+# Allow one 5s scan to create the parent, then keep it waiting for over 10s.
+real_sleep 18;
+let $parent_cutoff = `SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6)) * 1000000 AS UNSIGNED) - 10000000`;
+unlock tables;
+
+# Capture both outcomes before checking them so either lock requester may be the victim.
+--disable_result_log
+connection conn1;
+--disable_abort_on_error
+reap;
+let $first_errno = $mysql_errno;
+--enable_abort_on_error
+unlock tables;
+connection conn2;
+--disable_abort_on_error
+reap;
+let $second_errno = $mysql_errno;
+--enable_abort_on_error
+unlock tables;
+--enable_result_log
+
 --disable_warnings
 connection conn1;
+drop table trans_deadlock_gate;
 --error 0,942
 drop table t1;
 --error 0,942
@@ -149,5 +198,14 @@ drop table t2;
 
 connection conn0;
 --disable_query_log
+eval alter system set enable_lock_priority = '$saved_lock_priority';
 eval alter system set _lcl_op_interval = '$saved_lcl_interval';
+let $resolved = `SELECT LEAST($first_errno, $second_errno) = 0 AND GREATEST($first_errno, $second_errno) = 1213`;
+if ($resolved)
+{
+  let $wait_timeout = 5;
+  let $wait_condition = SELECT COUNT(*) = 1 FROM oceanbase.dba_ob_deadlock_event_history WHERE module = 'detector' AND visitor = CONCAT('{txid:', $waiting_tx, '}') AND role = 'witness' AND cycle_size = 4 AND create_time <= $parent_cutoff;
+  --source include/wait_condition.inc
+}
+eval SELECT $resolved AS table_lock_cycle_resolved;
 --enable_query_log
