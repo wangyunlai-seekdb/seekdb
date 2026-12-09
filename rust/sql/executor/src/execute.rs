@@ -373,7 +373,7 @@ fn scan<R: StatementReader>(
         ScanAccess::Fulltext(search) => {
             let source = reader.fulltext(table, search)?;
             let mut scan = FulltextScan::new(source, control)?;
-            retrieval_rows(&mut scan, pipeline, run)
+            pipeline.batches(&mut scan, run)
         }
         ScanAccess::Ann(search) => {
             let (candidates, source) = reader.ann(table, search)?;

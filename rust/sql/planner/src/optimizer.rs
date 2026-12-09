@@ -59,7 +59,7 @@ pub(super) enum AccessStrategy<I> {
     Index { storage: I, value: Value },
     ParallelScan,
     Ann { index: AnnIndex, order: bound_statement::AnnOrder, output: u64 },
-    Fulltext { index: FulltextIndex, matched: bound_statement::FulltextMatch, output: u64 },
+    Fulltext { index: FulltextIndex, matched: bound_statement::FulltextMatch, outputs: Box<[u64]> },
 }
 
 /// Catalog and storage facts for selecting one access path on an authorized table.

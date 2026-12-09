@@ -44,7 +44,7 @@ pub struct FulltextSearch {
     pub index_id: u64,
     pub index_version: i64,
     pub index_name: Vec<u8>,
-    pub output_column: u64,
+    pub output_columns: Box<[u64]>,
     pub search: Box<[u8]>,
 }
 

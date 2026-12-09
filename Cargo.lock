@@ -2050,6 +2050,7 @@ dependencies = [
  "cxx",
  "executor",
  "fulltext",
+ "fulltext-analysis",
  "logger",
  "physical-plan",
  "ring",

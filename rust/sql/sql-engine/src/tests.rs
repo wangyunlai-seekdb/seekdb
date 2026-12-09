@@ -207,7 +207,7 @@ impl Source for PointReader {
 impl FulltextSource for PointReader {
     type Error = StorageError;
     fn terms(&self) -> usize { panic!("unexpected fulltext read") }
-    fn lookup_document(&mut self, _: DocId) -> Result<Option<Value>, StorageError> { Err(StorageError::Storage) }
+    fn lookup_document(&mut self, _: DocId) -> Result<Option<Vec<Value>>, StorageError> { Err(StorageError::Storage) }
     fn rank_error(&self, _: RankError) -> StorageError { StorageError::Storage }
 }
 

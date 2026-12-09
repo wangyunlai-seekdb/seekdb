@@ -49,23 +49,29 @@ pub(super) fn generate<'sql, T, I, const N: usize>(
     };
     let count = limit_count(&plan.query)?;
     let lookup_columns;
+    let fulltext_columns;
     let (input, lowering, conditions) = match plan.strategy {
         ReadStrategy::Table { relation, access } => {
             let (table, ids) = take_input(relation)?;
-            let ids = if let AccessStrategy::Ann { output, .. } | AccessStrategy::Fulltext { output, .. } = &access {
-                lookup_columns = [*output];
-                &lookup_columns[..]
-            } else {
-                ids
+            let ids = match &access {
+                AccessStrategy::Ann { output, .. } => {
+                    lookup_columns = [*output];
+                    &lookup_columns[..]
+                }
+                AccessStrategy::Fulltext { outputs, .. } => {
+                    fulltext_columns = outputs.clone();
+                    &fulltext_columns[..]
+                }
+                _ => ids,
             };
             let access = match access {
                 AccessStrategy::Base(access) => ScanAccess::Table(PrimaryScan::Serial(access)),
                 AccessStrategy::Index { storage, value } => ScanAccess::Secondary { index: storage, key: value },
                 AccessStrategy::ParallelScan => ScanAccess::Table(PrimaryScan::Partitioned(Box::new([i64::MIN..=-1, 0..=i64::MAX]))),
-                AccessStrategy::Fulltext { index, matched, output } => ScanAccess::Fulltext(FulltextSearch {
+                AccessStrategy::Fulltext { index, matched, outputs } => ScanAccess::Fulltext(FulltextSearch {
                     index_id: index.id,
                     index_version: index.version,
-                    output_column: output,
+                    output_columns: outputs,
                     index_name: index.name,
                     search: matched.search,
                 }),

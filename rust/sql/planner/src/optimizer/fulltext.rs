@@ -13,8 +13,10 @@
 // limitations under the License.
 
 use catalog_metadata::FulltextIndex;
-use bound_statement::{LiteralForm, FulltextMatch, FulltextMode, BoundPredicate,BoundExpr, BoundQuery, OutputColumn, RelationId, Source, BoundColumnRef};
-use sql_types::{column::ScalarType, IntegerType};
+use bound_statement::{
+    BoundColumnRef, BoundExpr, BoundPredicate, BoundQuery, FulltextMatch, FulltextMode,
+    LiteralForm, RelationId, Source,
+};
 
 use super::{AccessStrategy, OptimizedQuery, ReadStrategy, Unsupported};
 
@@ -26,16 +28,22 @@ pub(crate) fn optimize_fulltext<'sql, I>(
         return Err(Unsupported);
     };
     let relation = *relation;
-    let [OutputColumn { expression: BoundExpr::Column(BoundColumnRef::Column(output)), .. }] =
-        query.projection.as_slice() else {
-        return Err(Unsupported);
-    };
-    if query.ann.is_some() || output.generated
-        || output.relation != relation
-        || !matches!(output.ty.scalar, ScalarType::Integer(IntegerType::Signed(_))) {
+    if query.ann.is_some() || query.projection.is_empty() {
         return Err(Unsupported);
     }
-    let output = output.catalog_id().ok_or(Unsupported)?.0;
+    let mut outputs = Vec::with_capacity(query.projection.len());
+    for projection in &query.projection {
+        let BoundExpr::Column(BoundColumnRef::Column(column)) = &projection.expression else {
+            return Err(Unsupported);
+        };
+        if column.generated || column.relation != relation {
+            return Err(Unsupported);
+        }
+        let id = column.catalog_id().ok_or(Unsupported)?.0;
+        if !outputs.contains(&id) {
+            outputs.push(id);
+        }
+    }
     let (column, search) = match_predicate(&query.filter).ok_or(Unsupported)?;
     let matched = FulltextMatch { column, search: search.into() };
     if matched.column.relation != relation {
@@ -49,7 +57,10 @@ pub(crate) fn optimize_fulltext<'sql, I>(
     query.filter.clear();
     Ok(OptimizedQuery {
         query,
-        strategy: ReadStrategy::Table { relation, access: AccessStrategy::Fulltext { index, matched, output } },
+        strategy: ReadStrategy::Table {
+            relation,
+            access: AccessStrategy::Fulltext { index, matched, outputs: outputs.into_boxed_slice() },
+        },
     })
 }
 

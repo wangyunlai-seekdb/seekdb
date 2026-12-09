@@ -12,33 +12,87 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod document;
+mod layout;
+
+use catalog_metadata::fulltext::{Definition, DocumentId};
 use cxx::UniquePtr;
+use document::{hidden_doc_id, hidden_row_key};
+use executor::FulltextSource;
 use fulltext::bm25::{CorpusStats, DocumentCount};
 use fulltext::ranker::{self, DocId, Posting, Source, Start};
+use fulltext_analysis::{AnalysisError, AnalyzerConfig, Parser, Term};
+use layout::Relation;
 use physical_plan::FulltextSearch;
-use row_data::Value;
-use executor::FulltextSource;
-use table_access::point_adapter;
+use row_data::{Row, Value, ValueRef};
+use sql_types::TextCollation;
+use table_scan::{IndexKey, KeyPart, KeyRange, Scan};
 
-use crate::native_bridge::ffi::{
-    open_native_fulltext, NativeFulltextRequest, NativeFulltextScan, NativeIntegerRow, NativePostingStart,
-};
-use crate::native_catalog::{Access, Table};
+use crate::native_bridge::ffi::NativeScanRow;
+use crate::native_catalog::{Access, CatalogError, Table};
 use super::{check_code, ExecutionError, ReadStatement, INVALID_PHYSICAL_ROW};
 
-struct PostingSource {
-    scan: UniquePtr<NativeFulltextScan>,
+struct PostingStream {
+    term: Term,
+    cursor: Option<UniquePtr<NativeScanRow>>,
 }
 
-fn doc_id(id: u64) -> DocId {
-    u128::from(id).to_be_bytes()
+struct PostingSource<'read, 'statement, 'txn, 'session> {
+    reader: &'read ReadStatement<'statement, 'txn, 'session>,
+    index: Relation,
+    base: Relation,
+    doc_to_rowkey: Option<(Relation, usize)>,
+    projection: Vec<usize>,
+    frequency: usize,
+    length: usize,
+    streams: Vec<PostingStream>,
 }
 
-fn heap_key(id: DocId) -> u64 {
-    u128::from_be_bytes(id) as u64
+fn rank_source_error(error: ExecutionError) -> ranker::Error {
+    match error {
+        ExecutionError::Engine(code) => ranker::Error::Source(code),
+        _ => ranker::Error::Invalid,
+    }
 }
 
-impl Source for PostingSource {
+fn analyzer(definition: &Definition) -> Result<(AnalyzerConfig, TextCollation), ExecutionError> {
+    let parser = if definition.parser_name.is_empty() {
+        Parser::Space
+    } else {
+        Parser::parse(&definition.parser_name).map_err(|_| INVALID_PHYSICAL_ROW)?
+    };
+    let config = AnalyzerConfig::parse(parser, &definition.parser_properties)
+        .map_err(|_| INVALID_PHYSICAL_ROW)?;
+    let collation = TextCollation::from_catalog_id(definition.collation)
+        .ok_or(ExecutionError::Catalog(CatalogError::UnsupportedTable))?;
+    Ok((config, collation))
+}
+
+fn analysis_error<E>(error: AnalysisError<E>) -> ExecutionError {
+    match error {
+        AnalysisError::Allocation => ExecutionError::Engine(-4013),
+        AnalysisError::InvalidEncoding => ExecutionError::Engine(-5250),
+        AnalysisError::TextSemantics(_) => INVALID_PHYSICAL_ROW,
+    }
+}
+
+fn posting_id(value: ValueRef<'_>, uses_heap_key: bool) -> Result<DocId, ExecutionError> {
+    match (value, uses_heap_key) {
+        (ValueRef::Unsigned(key), true) => Ok(hidden_doc_id(key)),
+        (ValueRef::Binary(bytes), false) => bytes.try_into().map_err(|_| INVALID_PHYSICAL_ROW),
+        _ => Err(INVALID_PHYSICAL_ROW),
+    }
+}
+
+fn point_key(value: &Value) -> Result<IndexKey<'_>, ExecutionError> {
+    match value {
+        Value::Signed(key) => Ok(IndexKey::Signed(*key)),
+        Value::Unsigned(key) => Ok(IndexKey::Unsigned(*key)),
+        _ => Err(INVALID_PHYSICAL_ROW),
+    }
+}
+
+impl Source for PostingSource<'_, '_, '_, '_> {
     fn corpus_stats(&mut self) -> Result<CorpusStats, ranker::Error> {
         Err(ranker::Error::Invalid)
     }
@@ -50,41 +104,79 @@ impl Source for PostingSource {
     fn postings(&mut self, term: usize, start: Start, out: &mut [Posting])
         -> Result<(usize, bool), ranker::Error>
     {
-        let (kind, after) = match start {
-            Start::Continue => (NativePostingStart::Continue, 0),
-            Start::Restart(None) => (NativePostingStart::Beginning, 0),
-            Start::After(id) | Start::Restart(Some(id)) => (NativePostingStart::After, heap_key(id)),
-        };
-        let mut docs = [0; 64];
-        let batch = out.len().min(docs.len());
-        let mut count = 0;
-        let mut end = false;
-        let code = self.scan.pin_mut().postings(term, kind, after, &mut docs[..batch], &mut count, &mut end);
-        if code != 0 {
-            return Err(ranker::Error::Source(code));
+        let state = self.streams.get_mut(term).ok_or(ranker::Error::Invalid)?;
+        let uses_heap_key = self.doc_to_rowkey.is_none();
+        if !matches!(start, Start::Continue) || state.cursor.is_none() {
+            let prefix = KeyPart::Value(IndexKey::Bytes(&state.term.bytes));
+            let seek = match start {
+                Start::Restart(Some(id)) | Start::After(id) => Some(id),
+                Start::Continue | Start::Restart(None) => None,
+            };
+            let from = match seek.as_ref() {
+                None => KeyPart::Minimum,
+                Some(id) if uses_heap_key => KeyPart::Value(IndexKey::Unsigned(
+                    hidden_row_key(*id).ok_or(ranker::Error::Invalid)?,
+                )),
+                Some(id) => KeyPart::Value(IndexKey::Bytes(id)),
+            };
+            let lower = [prefix, from];
+            let upper = [prefix, KeyPart::Maximum];
+            let bounds = Scan::KeyRange(KeyRange {
+                start: &lower,
+                end: &upper,
+                start_inclusive: seek.is_none(),
+                end_inclusive: true,
+            });
+            let scan = self.index.scan(&mut self.reader.statement.borrow_mut().inner, bounds)
+                .map_err(rank_source_error)?;
+            state.cursor = Some(scan);
         }
-        if count > batch {
-            return Err(ranker::Error::Invalid);
+        let cursor = state.cursor.as_mut().ok_or(ranker::Error::Invalid)?;
+        for (count, slot) in out.iter_mut().enumerate() {
+            let mut found = false;
+            check_code(cursor.pin_mut().advance(&mut found)).map_err(rank_source_error)?;
+            if !found {
+                return Ok((count, true));
+            }
+            let row = self.index.row(cursor).map_err(rank_source_error)?;
+            let value = |slot| row.value(slot).map_err(|_| ranker::Error::Invalid);
+            let id = posting_id(value(1)?, uses_heap_key).map_err(rank_source_error)?;
+            let ValueRef::Unsigned(frequency) = value(self.frequency)? else {
+                return Err(ranker::Error::Invalid);
+            };
+            let ValueRef::Unsigned(length) = value(self.length)? else {
+                return Err(ranker::Error::Invalid);
+            };
+            *slot = Posting { id, frequency, length };
         }
-        for (slot, id) in out.iter_mut().zip(docs).take(count) {
-            *slot = Posting { id: doc_id(id), frequency: 0, length: 0 };
-        }
-        Ok((count, end))
+        Ok((out.len(), false))
     }
 }
 
-impl FulltextSource for PostingSource {
+impl FulltextSource for PostingSource<'_, '_, '_, '_> {
     type Error = ExecutionError;
 
     fn terms(&self) -> usize {
-        self.scan.terms()
+        self.streams.len()
     }
 
-    fn lookup_document(&mut self, id: DocId) -> Result<Option<Value>, ExecutionError> {
-        let mut row = NativeIntegerRow { value: 0, is_null: false };
-        let mut found = false;
-        check_code(self.scan.pin_mut().lookup(heap_key(id), &mut row, &mut found))?;
-        Ok(found.then(|| if row.is_null { Value::Null } else { Value::Signed(row.value) }))
+    fn lookup_document(&mut self, id: DocId) -> Result<Option<Vec<Value>>, ExecutionError> {
+        let mut statement = self.reader.statement.borrow_mut();
+        let key = match &self.doc_to_rowkey {
+            Some((mapping, base_key_slot)) => {
+                let mapped = mapping.lookup(&mut statement.inner, IndexKey::Bytes(&id), |row| {
+                    row.value(*base_key_slot).map(ValueRef::into_owned).map_err(|_| INVALID_PHYSICAL_ROW)
+                })?;
+                let Some(key) = mapped else { return Ok(None) };
+                key
+            }
+            None => Value::Unsigned(hidden_row_key(id).ok_or(INVALID_PHYSICAL_ROW)?),
+        };
+        self.base.lookup(&mut statement.inner, point_key(&key)?, |row| {
+            self.projection.iter().map(|&column| {
+                row.value(column).map(ValueRef::into_owned).map_err(|_| INVALID_PHYSICAL_ROW)
+            }).collect()
+        })
     }
 
     fn rank_error(&self, error: ranker::Error) -> ExecutionError {
@@ -101,16 +193,44 @@ pub(super) fn open<'a>(
 ) -> Result<impl FulltextSource<Error = ExecutionError> + 'a, ExecutionError> {
     let mut statement = reader.statement.borrow_mut();
     statement.validate(table, Access::Select)?;
-    let request = NativeFulltextRequest {
-        table: table.id(), table_version: table.version(), catalog_version: table.catalog_version(),
-        index: search.index_id, index_version: search.index_version,
-        projection: search.output_column, search: &search.search,
+    let catalog = statement.session.catalog().map_err(ExecutionError::Catalog)?;
+    let definition = catalog.fulltext_definitions(table).map_err(ExecutionError::Catalog)?.into_iter()
+        .find(|item| item.index.id == search.index_id && item.index.version == search.index_version
+            && item.readable())
+        .ok_or(ExecutionError::Catalog(CatalogError::StaleCatalog))?;
+    let version = table.catalog_version();
+    let base = Relation::base(&catalog, table, definition.base_tablet)?;
+    let index = Relation::index(&catalog, version, &definition.index)?;
+    let &[base_key] = definition.base_key.as_slice() else {
+        return Err(INVALID_PHYSICAL_ROW);
     };
-    let mut code = 0;
-    let owner = open_native_fulltext(point_adapter::statement(&mut statement.inner), &request, &mut code);
-    check_code(code)?;
-    if owner.is_null() {
-        return Err(ExecutionError::InvalidHandle);
+    if base.key_columns() != 1
+        || base.slot(base_key)? != 0
+        || index.key_columns() != 2
+        || index.slot(definition.postings.word)? != 0
+        || index.slot(definition.postings.document)? != 1
+    {
+        return Err(INVALID_PHYSICAL_ROW);
     }
-    Ok(PostingSource { scan: owner })
+    let frequency = index.slot(definition.postings.frequency)?;
+    let length = index.slot(definition.postings.length)?;
+    let doc_to_rowkey = match &definition.document_id {
+        DocumentId::HiddenPrimaryKey => None,
+        DocumentId::TabletSequence { doc_to_rowkey, .. } => {
+            let mapping = Relation::index(&catalog, version, doc_to_rowkey)?;
+            if mapping.key_columns() != 1 {
+                return Err(INVALID_PHYSICAL_ROW);
+            }
+            let key_slot = mapping.slot(base_key)?;
+            Some((mapping, key_slot))
+        }
+    };
+    let projection = search.output_columns.iter()
+        .map(|&column| base.slot(column))
+        .collect::<Result<_, _>>()?;
+    let (config, collation) = analyzer(&definition)?;
+    let terms = config.analyze_utf8mb4(&search.search, collation)
+        .map_err(analysis_error)?.terms;
+    let streams = terms.into_iter().map(|term| PostingStream { term, cursor: None }).collect();
+    Ok(PostingSource { reader, index, base, doc_to_rowkey, projection, frequency, length, streams })
 }

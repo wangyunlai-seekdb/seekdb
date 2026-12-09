@@ -34,7 +34,7 @@ pub trait FulltextSource: Source {
     type Error: From<ReadInterruption>;
 
     fn terms(&self) -> usize;
-    fn lookup_document(&mut self, id: DocId) -> Result<Option<Value>, Self::Error>;
+    fn lookup_document(&mut self, id: DocId) -> Result<Option<Vec<Value>>, Self::Error>;
     fn rank_error(&self, error: ranker::Error) -> Self::Error;
 }
 
@@ -66,7 +66,7 @@ impl<'a, S: FulltextSource> FulltextScan<'a, S> {
 }
 
 impl<S: FulltextSource> BatchSource for FulltextScan<'_, S> {
-    type Row = Value;
+    type Row = Vec<Value>;
     type Error = S::Error;
 
     fn next_batch(&mut self, max_rows: NonZeroUsize) -> Result<Option<Vec<Self::Row>>, S::Error> {

@@ -210,29 +210,6 @@ pub(crate) mod ffi {
         is_null: bool,
     }
 
-    struct NativeFulltextIndex {
-        id: u64,
-        version: i64,
-        name: Vec<u8>,
-        column: u64,
-    }
-
-    struct NativeFulltextRequest<'a> {
-        table: u64,
-        table_version: i64,
-        catalog_version: i64,
-        index: u64,
-        index_version: i64,
-        projection: u64,
-        search: &'a [u8],
-    }
-
-    enum NativePostingStart {
-        Continue,
-        Beginning,
-        After,
-    }
-
     enum NativeScanKind {
         Full,
         IntegerPoint,
@@ -566,16 +543,6 @@ pub(crate) mod ffi {
             code: &mut i32,
         ) -> UniquePtr<NativeScanRow>;
         fn cell<'a>(self: &'a NativeScanRow, column: usize) -> NativePointCell<'a>;
-        type NativeFulltextScan;
-        fn native_fulltext_indexes(table: u64, version: i64, catalog_version: i64,
-            out: &mut Vec<NativeFulltextIndex>) -> i32;
-        fn open_native_fulltext(statement: Pin<&mut EngineStatement>, request: &NativeFulltextRequest,
-            code: &mut i32) -> UniquePtr<NativeFulltextScan>;
-        fn terms(self: &NativeFulltextScan) -> usize;
-        fn postings(self: Pin<&mut NativeFulltextScan>, term: usize, start: NativePostingStart,
-            after: u64, out: &mut [u64], count: &mut usize, end: &mut bool) -> i32;
-        fn lookup(self: Pin<&mut NativeFulltextScan>, doc: u64, row: &mut NativeIntegerRow,
-            found: &mut bool) -> i32;
         fn native_ann_indexes(table: u64, version: i64, catalog_version: i64,
             out: &mut Vec<NativeAnnIndex>) -> i32;
         type NativeAnnScan;

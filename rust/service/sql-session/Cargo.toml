@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 sql-engine = { workspace = true }
 fulltext = { workspace = true }
+fulltext-analysis = { workspace = true }
 transactions = { workspace = true }
 catalog = { workspace = true }
 catalog-metadata = { workspace = true }

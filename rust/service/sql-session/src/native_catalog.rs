@@ -385,10 +385,7 @@ impl Catalog<'_, EngineSnapshot> {
         self.validate(table, Access::Select)?;
         Ok(self.fulltext_definitions(table)?.into_iter().filter_map(|definition| {
             let [column] = definition.columns.as_slice() else { return None };
-            // The current storage scan opens the hidden primary-key layout only.
-            if !definition.readable()
-                || definition.document_id != catalog_metadata::fulltext::DocumentId::HiddenPrimaryKey
-            {
+            if !definition.readable() || definition.base_key.len() != 1 {
                 return None;
             }
             Some(catalog_metadata::FulltextIndex {
