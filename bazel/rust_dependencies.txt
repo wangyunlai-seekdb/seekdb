@@ -70,7 +70,7 @@ wal: file-io
 
 # Retrieval (rust/retrieval)
 fulltext: fulltext-query
-fulltext-analysis:
+fulltext-analysis: sql-types
 fulltext-query:
 vector-engine: vector-kernels
 
@@ -128,6 +128,7 @@ sql-session:
     catalog-metadata
     executor
     fulltext
+    fulltext-analysis
     logger
     physical-plan
     row-data

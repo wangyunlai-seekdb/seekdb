@@ -141,10 +141,10 @@ fn rowkey(columns: &[ColumnDefinition]) -> Result<Vec<u64>> {
     Ok(key.iter().map(|column| column.storage.id).collect())
 }
 
-fn unique<'a>(
-    items: &'a [Auxiliary],
+fn unique(
+    items: &[Auxiliary],
     mut matches: impl FnMut(&Auxiliary) -> bool,
-) -> Result<Option<&'a Auxiliary>> {
+) -> Result<Option<&Auxiliary>> {
     let mut matching = items.iter().filter(|item| matches(item));
     let first = matching.next();
     if matching.next().is_some() {
