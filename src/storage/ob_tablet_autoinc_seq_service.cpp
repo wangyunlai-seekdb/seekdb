@@ -163,7 +163,8 @@ static int get_local_ls(ObLS *&ls)
 int ObTabletAutoincSeqService::fetch_tablet_autoinc_seq_cache(
     const ObTabletID &tablet_id,
     const uint64_t cache_size,
-    ObTabletAutoincInterval &interval)
+    ObTabletAutoincInterval &interval,
+    const int64_t abs_timeout_us)
 {
   int ret = OB_SUCCESS;
   ObLS *ls = nullptr;
@@ -178,11 +179,14 @@ int ObTabletAutoincSeqService::fetch_tablet_autoinc_seq_cache(
     ret = OB_INVALID_ARGUMENT;
   } else if (OB_FAIL(get_local_ls(ls))) {
   } else {
-    ObBucketHashWLockGuard lock_guard(bucket_lock_, tablet_id.hash());
-    auto *worker = lib::Worker::self_;
-    const int64_t timeout = worker != nullptr && worker->is_timeout_ts_valid()
-        ? worker->get_timeout_remain() : ObTabletCommon::DEFAULT_GET_TABLET_DURATION_US;
-    if (OB_FAIL(ls->get_tablet(tablet_id, tablet_handle, timeout))) {
+    ObBucketHashWLockGuard lock_guard(bucket_lock_, tablet_id.hash(), abs_timeout_us);
+    const int64_t deadline = MIN(abs_timeout_us, lib::Worker::deadline_for_thread());
+    const int64_t timeout = deadline == INT64_MAX ? ObTabletCommon::DEFAULT_GET_TABLET_DURATION_US
+        : deadline - ObTimeUtility::current_time();
+    if (OB_FAIL(lock_guard.get_ret())) {
+    } else if (timeout <= 0) {
+      ret = OB_TIMEOUT;
+    } else if (OB_FAIL(ls->get_tablet(tablet_id, tablet_handle, timeout))) {
     } else if (OB_FAIL(tablet_handle.get_obj()->ObITabletMdsInterface::get_latest_tablet_status(
         user_data, writer, trans_stat, trans_version))) {
     } else if (OB_UNLIKELY(mds::TwoPhaseCommitState::ON_COMMIT != trans_stat)) {
@@ -190,7 +194,7 @@ int ObTabletAutoincSeqService::fetch_tablet_autoinc_seq_cache(
       LOG_WARN("tablet status is not committed",
           K(ret), K(user_data), K(trans_stat), K(writer), K(tablet_id));
     } else if (OB_FAIL(tablet_handle.get_obj()->fetch_tablet_autoinc_seq_cache(
-        cache_size, interval))) {
+        cache_size, interval, abs_timeout_us))) {
     }
   }
   return ret;

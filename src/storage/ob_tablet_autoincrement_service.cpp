@@ -95,34 +95,26 @@ int ObTabletAutoincMgr::set_interval(const ObTabletAutoincParam &param, ObTablet
   return ret;
 }
 
-int ObTabletAutoincMgr::fetch_interval(const ObTabletAutoincParam &param, ObTabletCacheInterval &interval)
+int ObTabletAutoincMgr::fetch_interval(const ObTabletAutoincParam &param, ObTabletCacheInterval &interval,
+    const int64_t abs_timeout_us)
 {
-  int ret = OB_SUCCESS;
   if (OB_UNLIKELY(!is_inited_)) {
-    ret = OB_NOT_INIT;
-  } else {
-    const int64_t TRY_LOCK_INTERVAL = 1000L; // 1ms
-    while (true) {
-      if (OB_SUCCESS != mutex_.trylock()) {
-        ob_usleep<common::ObWaitEventIds::STORAGE_AUTOINC_FETCH_CONFLICT_SLEEP>(TRY_LOCK_INTERVAL);
-        THIS_WORKER.sched_run();
-      } else {
-        break;
-      }
-    }
+    return OB_NOT_INIT;
+  }
+  lib::ObMutexGuardWithTimeout guard(mutex_, abs_timeout_us);
+  int ret = guard.get_ret();
+  if (OB_SUCC(ret)) {
     last_refresh_ts_ = ObTimeUtility::current_time();
-    // TODO(shuangcan): may need to optimize the lock performance here
-    if (OB_SUCC(set_interval(param, interval))) {
-      if (prefetch_condition()) {
-        if (OB_FAIL(fetch_new_range(param, tablet_id_, prefetch_node_))) {
-        }
+    if (last_refresh_ts_ >= abs_timeout_us) {
+      ret = OB_TIMEOUT;
+    } else if (OB_SUCC(set_interval(param, interval))) {
+      if (prefetch_condition() && OB_FAIL(fetch_new_range(param, tablet_id_, prefetch_node_, abs_timeout_us))) {
       }
     } else if (OB_SIZE_OVERFLOW == ret) {
-      if (OB_FAIL(fetch_new_range(param, tablet_id_, curr_node_))) {
+      if (OB_FAIL(fetch_new_range(param, tablet_id_, curr_node_, abs_timeout_us))) {
       } else if (OB_FAIL(set_interval(param, interval))) {
       }
     }
-    mutex_.unlock();
   }
   return ret;
 }
@@ -143,7 +135,8 @@ int ObTabletAutoincMgr::fetch_interval_without_cache(const ObTabletAutoincParam 
 
 int ObTabletAutoincMgr::fetch_new_range(const ObTabletAutoincParam &param,
                                         const common::ObTabletID &tablet_id,
-                                        ObTabletCacheNode &node)
+                                        ObTabletCacheNode &node,
+                                        const int64_t abs_timeout_us)
 {
   int ret = OB_SUCCESS;
   if (OB_UNLIKELY(!is_inited_)) {
@@ -151,25 +144,22 @@ int ObTabletAutoincMgr::fetch_new_range(const ObTabletAutoincParam &param,
   } else {
     ObTabletAutoincInterval interval;
     const uint64_t range_size = MAX(cache_size_, param.auto_increment_cache_size_);
-    bool finish = false;
-    for (int64_t retry_times = 0; OB_SUCC(ret) && !finish; retry_times++) {
-      auto *worker = lib::Worker::self_;
-      const int64_t timeout = worker != nullptr && worker->is_timeout_ts_valid()
-          ? worker->get_timeout_remain() : OB_DEFAULT_RPC_TIMEOUT;
-      if (OB_FAIL(storage::ObTabletAutoincSeqService::get_instance().fetch_tablet_autoinc_seq_cache(
-          tablet_id, range_size, interval))) {
-      } else {
-        finish = true;
-      }
-      if (OB_FAIL(ret) && is_retryable(ret)) {
-        // Overwrite a retryable error when the request is still runnable so that
-        // the next loop can retry the local log submission.
-        if (OB_UNLIKELY(timeout <= 0)) {
+    auto *worker = lib::Worker::self_;
+    const int64_t retry_deadline = MIN(abs_timeout_us, lib::Worker::deadline_for_thread());
+    while (OB_SUCC(ret)) {
+      if (ObTimeUtility::current_time() >= retry_deadline) {
+        ret = OB_TIMEOUT;
+      } else if (OB_SUCC(storage::ObTabletAutoincSeqService::get_instance().fetch_tablet_autoinc_seq_cache(
+          tablet_id, range_size, interval, abs_timeout_us))) {
+        break;
+      } else if (is_retryable(ret)) {
+        const int64_t remaining = retry_deadline - ObTimeUtility::current_time();
+        if (remaining <= 0) {
           ret = OB_TIMEOUT;
         } else if (OB_FAIL(worker != nullptr ? worker->check_status() : OB_SUCCESS)) {
         } else {
           interval.reset();
-          ob_usleep<common::ObWaitEventIds::STORAGE_AUTOINC_FETCH_RETRY_SLEEP>(RETRY_INTERVAL);
+          ob_usleep<common::ObWaitEventIds::STORAGE_AUTOINC_FETCH_RETRY_SLEEP>(MIN(RETRY_INTERVAL, remaining));
         }
       }
     }
@@ -198,7 +188,8 @@ ObTabletAutoincrementService::~ObTabletAutoincrementService()
 
 int ObTabletAutoincrementService::acquire_mgr(const common::ObTabletID &tablet_id,
     const int64_t init_cache_size,
-    ObTabletAutoincMgr *&autoinc_mgr)
+    ObTabletAutoincMgr *&autoinc_mgr,
+    const int64_t abs_timeout_us)
 {
   int ret = OB_SUCCESS;
   ObTabletAutoincKey key;
@@ -212,8 +203,9 @@ int ObTabletAutoincrementService::acquire_mgr(const common::ObTabletID &tablet_i
     if (OB_ENTRY_NOT_EXIST != ret) {
     } else {
       lib::ObMutex &mutex = init_node_mutexs_[key.tablet_id_.id() % INIT_NODE_MUTEX_NUM];
-      lib::ObMutexGuard guard(mutex);
-      if (OB_ENTRY_NOT_EXIST == (ret = tablet_autoinc_mgr_map_.get(key, autoinc_mgr))) {
+      lib::ObMutexGuardWithTimeout guard(mutex, abs_timeout_us);
+      if (OB_FAIL(guard.get_ret())) {
+      } else if (OB_ENTRY_NOT_EXIST == (ret = tablet_autoinc_mgr_map_.get(key, autoinc_mgr))) {
         if (OB_FAIL(tablet_autoinc_mgr_map_.alloc_value(autoinc_mgr))) {
         } else if (OB_FAIL(autoinc_mgr->init(key.tablet_id_, init_cache_size))) {
         } else if (OB_FAIL(tablet_autoinc_mgr_map_.insert_and_get(key, autoinc_mgr))) {
@@ -234,7 +226,8 @@ void ObTabletAutoincrementService::release_mgr(ObTabletAutoincMgr *autoinc_mgr)
   return;
 }
 
-int ObTabletAutoincrementService::get_autoinc_seq(const common::ObTabletID &tablet_id, uint64_t &autoinc_seq, const int64_t auto_increment_cache_size)
+int ObTabletAutoincrementService::get_autoinc_seq(const common::ObTabletID &tablet_id, uint64_t &autoinc_seq,
+    const int64_t auto_increment_cache_size, const int64_t abs_timeout_us)
 {
   int ret = OB_SUCCESS;
   ObTabletAutoincParam param;
@@ -242,12 +235,12 @@ int ObTabletAutoincrementService::get_autoinc_seq(const common::ObTabletID &tabl
   ObTabletAutoincMgr *autoinc_mgr = nullptr;
   if (OB_UNLIKELY(!is_inited_)) {
     ret = OB_NOT_INIT;
-  } else if (OB_FAIL(acquire_mgr(tablet_id, auto_increment_cache_size, autoinc_mgr))) {
+  } else if (OB_FAIL(acquire_mgr(tablet_id, auto_increment_cache_size, autoinc_mgr, abs_timeout_us))) {
   } else {
     ObTabletCacheInterval interval(tablet_id, 1/*cache size*/);
     if (OB_ISNULL(autoinc_mgr)) {
       ret = OB_ERR_UNEXPECTED;
-    } else if (OB_FAIL(autoinc_mgr->fetch_interval(param, interval))) {
+    } else if (OB_FAIL(autoinc_mgr->fetch_interval(param, interval, abs_timeout_us))) {
     } else if (OB_FAIL(interval.next_value(autoinc_seq))) {
     }
   }

@@ -119,13 +119,14 @@ private:
 class ObBucketWLockGuard final
 {
 public:
-  [[nodiscard]] ObBucketWLockGuard(ObBucketLock &lock, const uint64_t bucket_index)
+  [[nodiscard]] ObBucketWLockGuard(ObBucketLock &lock, const uint64_t bucket_index,
+      const int64_t abs_timeout_us = INT64_MAX)
      : lock_(lock),
        index_(bucket_index),
        ret_(OB_SUCCESS),
        lock_start_ts_(0)
   {
-    if (OB_UNLIKELY(OB_SUCCESS != (ret_ = lock_.wrlock(index_)))) {
+    if (OB_UNLIKELY(OB_SUCCESS != (ret_ = lock_.wrlock(index_, abs_timeout_us)))) {
       COMMON_LOG_RET(WARN, ret_, "Fail to write lock bucket, ", K_(index), K_(ret));
     } else {
       lock_start_ts_ = common::ObClockGenerator::getClock();
@@ -299,8 +300,9 @@ private:
 class ObBucketHashWLockGuard final
 {
 public:
-  [[nodiscard]] ObBucketHashWLockGuard(ObBucketLock &lock, const uint64_t hash_value)
-    : guard_(lock, lock.get_bucket_idx(hash_value))
+  [[nodiscard]] ObBucketHashWLockGuard(ObBucketLock &lock, const uint64_t hash_value,
+      const int64_t abs_timeout_us = INT64_MAX)
+    : guard_(lock, lock.get_bucket_idx(hash_value), abs_timeout_us)
   {
   }
   ~ObBucketHashWLockGuard() {}

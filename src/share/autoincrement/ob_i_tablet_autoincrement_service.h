@@ -35,9 +35,11 @@ class ObITabletAutoincrementService
 public:
   virtual ~ObITabletAutoincrementService() {}
 
+  // A supplied timeout is an absolute wall-clock deadline in microseconds.
   virtual int next_value(
       const common::ObTabletID &tablet_id,
-      uint64_t &value) = 0;
+      uint64_t &value,
+      int64_t abs_timeout_us = INT64_MAX) = 0;
 };
 
 } // namespace share

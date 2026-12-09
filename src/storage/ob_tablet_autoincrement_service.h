@@ -67,7 +67,7 @@ public:
   int init(const common::ObTabletID &tablet_id, const int64_t cache_size);
   void reset();
   int clear();
-  int fetch_interval(const ObTabletAutoincParam &param, ObTabletCacheInterval &interval);
+  int fetch_interval(const ObTabletAutoincParam &param, ObTabletCacheInterval &interval, int64_t abs_timeout_us);
   int fetch_interval_without_cache(const ObTabletAutoincParam &param, ObTabletCacheInterval &interval);
   void destroy() {}
 
@@ -82,7 +82,7 @@ private:
   int set_interval(const ObTabletAutoincParam &param, ObTabletCacheInterval &interval);
   int fetch_new_range(const ObTabletAutoincParam &param,
                       const common::ObTabletID &tablet_id,
-                      ObTabletCacheNode &node);
+                      ObTabletCacheNode &node, int64_t abs_timeout_us = INT64_MAX);
   bool prefetch_condition()
   {
     return !prefetch_node_.is_valid() &&
@@ -128,12 +128,11 @@ public:
   int init();
   void destroy();
   int get_tablet_cache_interval(ObTabletCacheInterval &interval);
-  int get_autoinc_seq(const common::ObTabletID &tablet_id, uint64_t &autoinc_seq, const int64_t cache_size=ObTabletAutoincrementService::DEFAULT_CACHE_SIZE);
-  int next_value(
-      const common::ObTabletID &tablet_id,
-      uint64_t &value) override
+  int get_autoinc_seq(const common::ObTabletID &tablet_id, uint64_t &autoinc_seq,
+      int64_t cache_size = DEFAULT_CACHE_SIZE, int64_t abs_timeout_us = INT64_MAX);
+  int next_value(const common::ObTabletID &tablet_id, uint64_t &value, int64_t abs_timeout_us) override
   {
-    return get_autoinc_seq(tablet_id, value);
+    return get_autoinc_seq(tablet_id, value, DEFAULT_CACHE_SIZE, abs_timeout_us);
   }
   int copy_sequences_for_fork(
       const common::ObIArray<common::ObTabletID> &source_tablet_ids,
@@ -168,7 +167,8 @@ private:
   int collect_single_table_cache_invalidation_(
       const schema::ObSimpleTableSchemaV2 &table_schema,
       common::ObIArray<common::ObTabletID> &cache_tablet_ids);
-  int acquire_mgr(const common::ObTabletID &tablet_id, const int64_t init_cache_size, ObTabletAutoincMgr *&autoinc_mgr);
+  int acquire_mgr(const common::ObTabletID &tablet_id, int64_t init_cache_size,
+      ObTabletAutoincMgr *&autoinc_mgr, int64_t abs_timeout_us = INT64_MAX);
   void release_mgr(ObTabletAutoincMgr *autoinc_mgr);
 
   ObTabletAutoincrementService();

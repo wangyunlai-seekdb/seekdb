@@ -106,7 +106,8 @@ public:
   int fetch_tablet_autoinc_seq_cache(
       const common::ObTabletID &tablet_id,
       const uint64_t cache_size,
-      share::ObTabletAutoincInterval &interval);
+      share::ObTabletAutoincInterval &interval,
+      int64_t abs_timeout_us);
   int batch_get_tablet_autoinc_seq(
       common::ObIArray<share::ObTabletAutoincSeqCopyParam> &params);
   int batch_set_tablet_autoinc_seq(

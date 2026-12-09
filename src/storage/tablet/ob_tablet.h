@@ -452,7 +452,8 @@ public:
 
   int fetch_tablet_autoinc_seq_cache(
       const uint64_t cache_size,
-      share::ObTabletAutoincInterval &result);
+      share::ObTabletAutoincInterval &result,
+      int64_t abs_timeout_us);
 
   int update_tablet_autoinc_seq(const uint64_t autoinc_seq, const bool is_tablet_creating);
   int get_kept_snapshot_info(
@@ -602,7 +603,8 @@ private:
 
   int write_sync_tablet_seq_log(ObTabletAutoincSeq &autoinc_seq,
                                 const bool is_tablet_creating,
-                                share::SCN &scn);
+                                share::SCN &scn,
+                                int64_t abs_timeout_us = INT64_MAX);
 
   int update_ddl_info(
       const int64_t schema_version,

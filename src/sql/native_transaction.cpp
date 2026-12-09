@@ -57,7 +57,7 @@ int32_t next_tablet_sequence(table_access::EngineStatement &statement, uint64_t 
   } else if (service == nullptr) {
     return OB_NOT_INIT;
   }
-  return service->next_value(tablet, sequence);
+  return service->next_value(tablet, sequence, statement.deadline_micros());
 }
 
 struct NativeScanRow::State

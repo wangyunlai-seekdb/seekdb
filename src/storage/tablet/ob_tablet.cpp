@@ -3241,7 +3241,8 @@ int ObTablet::build_sstable_clone_param(
 
 int ObTablet::fetch_tablet_autoinc_seq_cache(
     const uint64_t cache_size,
-    share::ObTabletAutoincInterval &result)
+    share::ObTabletAutoincInterval &result,
+    const int64_t abs_timeout_us)
 {
   int ret = OB_SUCCESS;
   ObArenaAllocator allocator(common::ObMemAttr("FetchAutoSeq"));
@@ -3273,7 +3274,7 @@ int ObTablet::fetch_tablet_autoinc_seq_cache(
     const ObTabletID &tablet_id = tablet_meta_.tablet_id_;
     SCN scn = SCN::min_scn();
     if (OB_FAIL(autoinc_seq.set_autoinc_seq_value(allocator, result_autoinc_seq))) {
-    } else if (OB_FAIL(write_sync_tablet_seq_log(autoinc_seq, false/*is_tablet_creating*/, scn))) {
+    } else if (OB_FAIL(write_sync_tablet_seq_log(autoinc_seq, false/*is_tablet_creating*/, scn, abs_timeout_us))) {
     } else {
       result.start_ = interval_start;
       result.end_ = interval_end;
@@ -3376,7 +3377,8 @@ int ObTablet::get_kept_snapshot_info(
 
 int ObTablet::write_sync_tablet_seq_log(ObTabletAutoincSeq &autoinc_seq,
                                         const bool is_tablet_creating,
-                                        share::SCN &scn)
+                                        share::SCN &scn,
+                                        const int64_t abs_timeout_us)
 {
   int ret = OB_SUCCESS;
   const int64_t WAIT_TIME = 1000; // 1ms
@@ -3396,17 +3398,26 @@ int ObTablet::write_sync_tablet_seq_log(ObTabletAutoincSeq &autoinc_seq,
   wal::LSN lsn;
   const SCN ref_scn = SCN::min_scn();
   uint64_t new_autoinc_seq = 0;
-  auto *worker = lib::Worker::self_;
-  if (OB_FAIL(autoinc_seq.get_autoinc_seq_value(new_autoinc_seq))) {
+  const int64_t deadline = MIN(abs_timeout_us, lib::Worker::deadline_for_thread());
+  if (ObTimeUtility::current_time() >= deadline) {
+    ret = OB_TIMEOUT;
+  } else if (OB_FAIL(autoinc_seq.get_autoinc_seq_value(new_autoinc_seq))) {
   } else if (OB_FAIL(log.init(tablet_id, new_autoinc_seq))) {
   } else if (OB_ISNULL(cb = op_alloc(ObSyncTabletSeqMdsLogCb))) {
     ret = OB_ALLOCATE_MEMORY_FAILED;
   } else if (OB_FAIL(base_header.serialize(buffer, buffer_size, pos))) {
   } else if (OB_FAIL(log.serialize(buffer, buffer_size, pos))) {
   } else if (OB_FAIL(cb->init(tablet_id, static_cast<int64_t>(new_autoinc_seq)))) {
-  } else if (OB_FAIL(set<ObTabletAutoincSeq>(std::move(autoinc_seq), cb->get_mds_ctx(),
-      worker != nullptr && worker->is_timeout_ts_valid()
-          ? worker->get_timeout_remain() : OB_DEFAULT_RPC_TIMEOUT))) {
+  } else {
+    const int64_t remaining = deadline == INT64_MAX ? OB_DEFAULT_RPC_TIMEOUT
+        : deadline - ObTimeUtility::current_time();
+    if (remaining <= 0) {
+      ret = OB_TIMEOUT;
+    } else {
+      ret = set<ObTabletAutoincSeq>(std::move(autoinc_seq), cb->get_mds_ctx(), remaining);
+    }
+  }
+  if (OB_FAIL(ret)) {
   } else if (OB_FAIL(log_handler->append(buffer,
                                          buffer_size,
                                          ref_scn,
@@ -3417,24 +3428,22 @@ int ObTablet::write_sync_tablet_seq_log(ObTabletAutoincSeq &autoinc_seq,
     cb->on_failure();
   } else {
     // wait until majority
-    bool wait_timeout = false;
-    int64_t start_time = ObTimeUtility::fast_current_time();
-    while (!cb->is_finished() && !wait_timeout) {
-      ob_usleep(WAIT_TIME);
-      retry_cnt++;
-      if (retry_cnt % 1000 == 0) {
-        if (ObTimeUtility::fast_current_time() - start_time > SYNC_TABLET_SEQ_LOG_TIMEOUT) {
-          wait_timeout = true;
-        }
-        LOG_WARN("submit sync tablet seq log wait too much time", K(retry_cnt), K(wait_timeout));
+    const int64_t start_time = ObTimeUtility::current_time();
+    const int64_t wait_deadline = MIN(abs_timeout_us, start_time + SYNC_TABLET_SEQ_LOG_TIMEOUT);
+    int64_t remaining = wait_deadline - start_time;
+    while (!cb->is_finished() && remaining > 0) {
+      ob_usleep(MIN(WAIT_TIME, remaining));
+      remaining = wait_deadline - ObTimeUtility::current_time();
+      if (++retry_cnt % 1000 == 0) {
+        LOG_WARN("submit sync tablet seq log wait too much time", K(retry_cnt), K(remaining));
       }
     }
-    if (wait_timeout) {
+    if (!cb->is_finished()) {
       ret = OB_TIMEOUT;
     } else if (cb->is_failed()) {
       ret = OB_NOT_MASTER;
     } else {
-      int64_t wait_time = ObTimeUtility::fast_current_time() - start_time;
+      const int64_t wait_time = ObTimeUtility::current_time() - start_time;
       LOG_INFO("submit sync tablet seq log succeed", K(ret), K(tablet_id),
           K(new_autoinc_seq), K(lsn), K(scn), K(wait_time));
     }
