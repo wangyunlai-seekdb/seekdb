@@ -26,6 +26,7 @@ filegroup(
     srcs = [
         "lib/charset/ob_ctype_uca_tab.h",
         "lib/charset/ob_ctype_utf8_tab.h",
+        "lib/charset/ob_uctype.h",
     ],
     visibility = ["//rust/shared/sql-types:__pkg__"],
 )

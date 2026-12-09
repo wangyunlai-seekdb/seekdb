@@ -16,6 +16,7 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 mod unicode;
+pub mod utf8mb4;
 
 use crate::TextCollation::{self, Utf8mb4Bin, Utf8mb4GeneralCi, Utf8mb4UnicodeCi};
 
@@ -68,7 +69,7 @@ impl Hash for TextKey<'_> {
         match self.collation {
             Utf8mb4Bin => self.text.trim_end_matches(' ').as_bytes().hash(state),
             Utf8mb4GeneralCi => hash_utf8mb4_general_ci(self.text, state),
-            Utf8mb4UnicodeCi => unicode::hash(self.text, state),
+            Utf8mb4UnicodeCi => unicode::hash(self.text.as_bytes(), state),
         }
     }
 }
@@ -76,6 +77,28 @@ impl Hash for TextKey<'_> {
 /// Hash a general-ci value without normalizing away the stored source bytes.
 pub fn hash_utf8mb4_general_ci(text: &str, state: &mut impl Hasher) {
     hash_padded_weights(text.chars().map(|character| general_weight(u32::from(character))), general_weight(32), state);
+}
+
+/// Hash encoded code points using the same equality as the padded collation comparator.
+/// The caller supplies UTF8MB4 bytes accepted by `decode_utf8`.
+pub fn hash_utf8mb4(collation: TextCollation, mut bytes: &[u8], state: &mut impl Hasher) {
+    match collation {
+        Utf8mb4Bin => {
+            while let Some((b' ', prefix)) = bytes.split_last() {
+                bytes = prefix;
+            }
+            bytes.hash(state);
+        }
+        Utf8mb4GeneralCi => {
+            let weights = std::iter::from_fn(|| {
+                let (code, width) = decode_utf8(bytes)?;
+                bytes = &bytes[width..];
+                Some(general_weight(code))
+            });
+            hash_padded_weights(weights, general_weight(32), state);
+        }
+        Utf8mb4UnicodeCi => unicode::hash(bytes, state),
+    }
 }
 
 fn hash_padded_weights(weights: impl Iterator<Item = u16>, pad: u16, state: &mut impl Hasher) {
@@ -158,35 +181,37 @@ fn general_weight(code: u32) -> u16 {
         0xfffd
     } else {
         let code = code as usize;
-        let page = GENERAL_WEIGHTS.page_index[code >> 8];
+        let page = GENERAL_DATA.page_index[code >> 8];
         if page == u8::MAX {
             code as u16
         } else {
-            GENERAL_WEIGHTS.pages[usize::from(page)][code & 0xff]
+            GENERAL_DATA.weights[usize::from(page)][code & 0xff]
         }
     }
 }
 
-struct WeightTable {
+struct GeneralTable {
     page_index: [u8; 256],
-    pages: [[u16; 256]; 11],
+    weights: [[u16; 256]; 11],
+    lowercase: [[u16; 256]; 11],
 }
 
-// Compile the existing charset weights into a Rust table so C++ and Rust share one source.
-static GENERAL_WEIGHTS: WeightTable = read_general_weights(include_bytes!(
+// Compile the existing case mappings and collation weights from one shared source.
+static GENERAL_DATA: GeneralTable = read_general_table(include_bytes!(
     "../../../../src/oblib/lib/charset/ob_ctype_utf8_tab.h"
 ));
 
-const fn read_general_weights(source: &[u8]) -> WeightTable {
+const fn read_general_table(source: &[u8]) -> GeneralTable {
     let prefix = b"ObUnicaseInfoChar utf8_plane";
     let table = find(source, b"ob_unicase_pages_default[256]", 0);
-    let mut out = WeightTable {
+    let mut out = GeneralTable {
         page_index: [u8::MAX; 256],
-        pages: [[0; 256]; 11],
+        weights: [[0; 256]; 11],
+        lowercase: [[0; 256]; 11],
     };
     let mut cursor = 0;
     let mut page = 0;
-    while page < out.pages.len() {
+    while page < out.weights.len() {
         cursor = find(source, prefix, cursor) + prefix.len();
         assert!(cursor < table);
         let high = hex(source[cursor]) * 16 + hex(source[cursor + 1]);
@@ -196,16 +221,12 @@ const fn read_general_weights(source: &[u8]) -> WeightTable {
         let mut low = 0;
         while low < 256 {
             cursor = find(source, b"{0x", cursor);
-            assert!(source[cursor + 7] == b',' && source[cursor + 14] == b',');
+            assert!(source[cursor + 7] == b',' && source[cursor + 8] == b'0' && source[cursor + 9] == b'x');
+            assert!(source[cursor + 14] == b',');
             assert!(source[cursor + 15] == b'0' && source[cursor + 16] == b'x');
             assert!(source[cursor + 21] == b'}');
-            let mut weight = 0;
-            let mut digit = 17;
-            while digit <= 20 {
-                weight = weight * 16 + hex(source[cursor + digit]);
-                digit += 1;
-            }
-            out.pages[page][low] = weight;
+            out.lowercase[page][low] = hex_word(source, cursor + 10);
+            out.weights[page][low] = hex_word(source, cursor + 17);
             low += 1;
             cursor += 22;
         }
@@ -235,6 +256,16 @@ const fn read_general_weights(source: &[u8]) -> WeightTable {
     }
     assert!(matches_at(source, b"};", cursor));
     out
+}
+
+const fn hex_word(source: &[u8], start: usize) -> u16 {
+    let mut value = 0;
+    let mut index = 0;
+    while index < 4 {
+        value = value * 16 + hex(source[start + index]);
+        index += 1;
+    }
+    value
 }
 
 const fn skip_whitespace(source: &[u8], mut start: usize) -> usize {
