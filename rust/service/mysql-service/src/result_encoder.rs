@@ -53,6 +53,15 @@ impl ResultEncoder {
                 Value::Unsigned(value) => EncodedCell::Bytes(value.to_string().into_bytes().into()),
                 Value::Decimal(value) => EncodedCell::Bytes(value.to_sql_text().into_bytes().into()),
                 Value::Text(value, _) | Value::Binary(value) => EncodedCell::Bytes(value),
+                Value::Json(value) => {
+                    let invalid = |_| ExecutionError::InvalidHandle;
+                    let document = json::BinaryDocument::new(value.as_ref())
+                        .map_err(invalid)?;
+                    let root = document.root().map_err(invalid)?;
+                    let text = json::format::format(root, Default::default(), &mut |_, _| Err(()))
+                        .map_err(|_| ExecutionError::InvalidHandle)?;
+                    EncodedCell::Bytes(text.into())
+                }
                 Value::Temporal(Temporal::DateTime(epoch)) => {
                     let calendar = CalendarDateTime::from_epoch(epoch).ok_or(ExecutionError::InvalidHandle)?;
                     self.datetime(calendar, field.decimals)
@@ -118,6 +127,10 @@ pub(crate) fn wire_type(ty: SqlType) -> Option<WireType> {
     };
     match ty {
         SqlType::Null => {}
+        SqlType::Json => {
+            result.kind = NativeColumnType::JsonResult;
+            result.size = u32::MAX;
+        }
         SqlType::Decimal(ty) => {
             result.kind = NativeColumnType::DecimalResult;
             result.size = u32::from((ty.precision() - ty.scale()).max(1))
@@ -167,7 +180,8 @@ pub(crate) fn wire_column(column: &SelectColumn) -> Option<NativeTextColumn> {
     Some(NativeTextColumn {
         kind: wire.kind,
         is_unsigned: wire.is_unsigned,
-        is_binary: column.computed && matches!(column.descriptor.ty, SqlType::Null | SqlType::Integer(_) | SqlType::Decimal(_)),
+        is_binary: matches!(column.descriptor.ty, SqlType::Json)
+            || column.computed && matches!(column.descriptor.ty, SqlType::Null | SqlType::Integer(_) | SqlType::Decimal(_)),
         is_primary_key: column.primary_key,
         collation: wire.collation,
         decimals: wire.decimals,

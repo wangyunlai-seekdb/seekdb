@@ -27,6 +27,7 @@ memory-transport = ["nio/memory-transport"]
 cxx = "1"
 compression = { workspace = true }
 config = { workspace = true }
+json = { workspace = true }
 nio = { workspace = true }
 sql-session = { workspace = true }
 row-data = { workspace = true }

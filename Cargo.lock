@@ -1220,6 +1220,7 @@ dependencies = [
  "compression",
  "config",
  "cxx",
+ "json",
  "libc",
  "nio",
  "row-data",
@@ -1803,6 +1804,8 @@ name = "scalar"
 version = "0.1.0"
 dependencies = [
  "cxx",
+ "fulltext-analysis",
+ "json",
  "row-data",
  "sql-decimal",
  "sql-types",

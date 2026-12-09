@@ -467,6 +467,7 @@ pub(crate) mod ffi {
         DateTimeResult,
         Timestamp,
         MysqlDateTime,
+        JsonResult,
         Unsigned64,
     }
 

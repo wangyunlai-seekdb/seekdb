@@ -582,12 +582,54 @@ fn execution_error(error: ExecutionError) -> Reply {
             );
             Reply { engine_error: -4157, error_message, ..reply(Code::Engine) }
         }
+        ExecutionError::Tokenize(error) => tokenize_error(error),
         ExecutionError::Engine(code) => Reply { engine_error: code, ..reply(Code::Engine) },
         ExecutionError::WriteConflict => reply(Code::WriteConflict),
         ExecutionError::ResultTooLarge => reply(Code::ResultTooLarge),
         ExecutionError::Catalog(error) => query_catalog_error(error),
         _ => reply(Code::Internal),
     }
+}
+
+fn tokenize_error(error: scalar::TokenizeError) -> Reply {
+    use scalar::{TokenizeConfigError, TokenizeError};
+
+    let (engine_error, message) = match error {
+        TokenizeError::ArgumentCount => (
+            -5054,
+            "Incorrect parameter count in the call to native function 'tokenize'",
+        ),
+        TokenizeError::UnknownParser => (-9203, "Function not defined"),
+        TokenizeError::InvalidArgument => (-4002, "Invalid argument"),
+        TokenizeError::UnsupportedCharset => (-4007, "TOKENIZE input character set not supported"),
+        TokenizeError::InvalidEncoding => (-5250, "Invalid UTF8MB4 character string"),
+        TokenizeError::InvalidJson => (-5412, "Invalid JSON text in argument."),
+        TokenizeError::JsonDepth => (-5428, "The JSON document exceeds the maximum depth."),
+        TokenizeError::OptionsArray => (-4002, "Incorrect arguments to parser args should be in an array."),
+        TokenizeError::UnknownOption => (-4002, "Incorrect arguments to TOKENIZE config"),
+        TokenizeError::OutputMode => (-4002, "Incorrect arguments to output mode should be string default or all"),
+        TokenizeError::Case => (-4007, "case indentifier not supported"),
+        TokenizeError::Stopwords => (-4007, "stopwords not supported"),
+        TokenizeError::ParserArguments => (-4002, "Incorrect arguments to format in additional_args form"),
+        TokenizeError::UnsupportedParserOptions(parser) => return Reply {
+            engine_error: -4007,
+            error_message: format!("{} config not supported", parser.name()).into_bytes(),
+            ..reply(Code::Engine)
+        },
+        TokenizeError::ParserConfig(error) => (-4002, match error {
+            TokenizeConfigError::MinTokenSize => "Incorrect arguments to the min_token_size must be in [1, 16]",
+            TokenizeConfigError::MaxTokenSize => "Incorrect arguments to the max_token_size must be in [10, 84]",
+            TokenizeConfigError::TokenSizeRange => "Incorrect arguments to the max_token_size must be equal to or greater than min_token_size",
+            TokenizeConfigError::NgramTokenSize => "Incorrect arguments to the ngram_token_size must be in [1, 10]",
+            TokenizeConfigError::MinNgramSize => "Incorrect arguments to the min_ngram_size must be in [1, 16]",
+            TokenizeConfigError::MaxNgramSize => "Incorrect arguments to the max_ngram_size must be in [1, 16]",
+            TokenizeConfigError::IkMode => "Incorrect arguments to the ik_mode should be max_word or smart",
+            _ => "Incorrect arguments to TOKENIZE parser properties",
+        }),
+        TokenizeError::Allocation => (-4013, "Allocation failed"),
+        TokenizeError::JsonConstruction => (-4016, "Could not build TOKENIZE result"),
+    };
+    Reply { engine_error, error_message: message.as_bytes().to_vec(), ..reply(Code::Engine) }
 }
 
 pub(crate) fn query_catalog_error(error: CatalogError) -> Reply {

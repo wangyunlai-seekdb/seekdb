@@ -1,0 +1,21 @@
+SELECT TOKENIZE('Database DATABASE the') AS words;
+words
+["database"]
+SELECT TOKENIZE(NULL) AS words;
+words
+[]
+SELECT TOKENIZE('ab abc ABC', ' ngram ', '[{"output":"all"}, {"additional_args":[{"ngram_token_size":3}]}]') AS details;
+details
+{"tokens": [{"abc": 2}], "doc_len": 2}
+SELECT TOKENIZE();
+ERROR 42000: Incorrect parameter count in the call to native function 'tokenize'
+SELECT TOKENIZE('database', '');
+ERROR HY000: Invalid argument
+SELECT TOKENIZE('database', 'space', '[{');
+ERROR 22032: Invalid JSON text in argument.
+SELECT TOKENIZE('database', 'ngram', '[{"additional_args":[{"ngram_token_size":11}]}]');
+ERROR HY000: Incorrect arguments to the ngram_token_size must be in [1, 10]
+SELECT TOKENIZE('database', 'space', '[{"additional_args":[{"ngram_token_size":3}]}]');
+ERROR 0A000: space config not supported
+SELECT TOKENIZE('database', 'space', '[{"additional_args":[{"min_token_size":11}, {"max_token_size":10}]}]');
+ERROR HY000: Incorrect arguments to the max_token_size must be equal to or greater than min_token_size
