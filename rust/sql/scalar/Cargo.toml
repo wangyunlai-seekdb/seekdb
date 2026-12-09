@@ -10,5 +10,7 @@ cxx = ["dep:cxx"]
 [dependencies]
 row-data = { workspace = true }
 cxx = { version = "1.0", optional = true }
+fulltext-analysis = { workspace = true }
+json = { workspace = true }
 sql-decimal = { workspace = true }
 sql-types = { workspace = true }

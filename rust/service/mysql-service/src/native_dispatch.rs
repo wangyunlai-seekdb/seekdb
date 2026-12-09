@@ -69,6 +69,7 @@ const MYSQL_TYPE_LONGLONG: u32 = 8;
 const MYSQL_TYPE_INT24: u32 = 9;
 const MYSQL_TYPE_DATETIME: u32 = 12;
 const MYSQL_TYPE_TIMESTAMP: u32 = 7;
+const MYSQL_TYPE_JSON: u32 = 245;
 const MYSQL_TYPE_NEWDECIMAL: u32 = 246;
 const MYSQL_TYPE_VAR_STRING: u32 = 253;
 const MYSQL_TYPE_STRING: u32 = 254;
@@ -604,6 +605,7 @@ fn mysql_type(kind: NativeColumnType) -> u32 {
         NativeColumnType::Other => MYSQL_TYPE_NULL,
         NativeColumnType::DecimalResult => MYSQL_TYPE_NEWDECIMAL,
         NativeColumnType::DateTimeResult => MYSQL_TYPE_DATETIME,
+        NativeColumnType::JsonResult => MYSQL_TYPE_JSON,
         NativeColumnType::Timestamp => MYSQL_TYPE_TIMESTAMP,
         NativeColumnType::Utf8mb4CharGeneralCi => MYSQL_TYPE_STRING,
         _ => MYSQL_TYPE_VAR_STRING,

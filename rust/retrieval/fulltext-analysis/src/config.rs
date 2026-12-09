@@ -41,18 +41,22 @@ pub enum ConfigError {
 
 impl Parser {
     pub fn parse(name: &[u8]) -> Result<Self, ConfigError> {
-        for (spelling, parser) in [
-            (b"space".as_slice(), Self::Space),
-            (b"beng", Self::English),
-            (b"ngram", Self::Ngram),
-            (b"ngram2", Self::NgramRange),
-            (b"ik", Self::Ik),
-        ] {
-            if name.eq_ignore_ascii_case(spelling) {
+        for parser in [Self::Space, Self::English, Self::Ngram, Self::NgramRange, Self::Ik] {
+            if name.eq_ignore_ascii_case(parser.name().as_bytes()) {
                 return Ok(parser);
             }
         }
         Err(ConfigError::UnknownParser)
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Space => "space",
+            Self::English => "beng",
+            Self::Ngram => "ngram",
+            Self::NgramRange => "ngram2",
+            Self::Ik => "ik",
+        }
     }
 
     pub fn validate_charset(self, is_utf8mb4: bool) -> Result<(), ConfigError> {
