@@ -37,7 +37,7 @@ struct PostingStream {
     cursor: Option<UniquePtr<NativeScanRow>>,
 }
 
-struct PostingSource<'read, 'statement, 'txn, 'session> {
+pub(super) struct PostingSource<'read, 'statement, 'txn, 'session> {
     reader: &'read ReadStatement<'statement, 'txn, 'session>,
     index: Relation,
     base: Relation,
@@ -188,9 +188,11 @@ impl FulltextSource for PostingSource<'_, '_, '_, '_> {
     }
 }
 
-pub(super) fn open<'a>(
-    reader: &'a ReadStatement<'_, '_, '_>, table: &Table, search: &FulltextSearch,
-) -> Result<impl FulltextSource<Error = ExecutionError> + 'a, ExecutionError> {
+pub(super) fn open<'a, 'statement, 'txn, 'session>(
+    reader: &'a ReadStatement<'statement, 'txn, 'session>,
+    table: &Table,
+    search: &FulltextSearch,
+) -> Result<PostingSource<'a, 'statement, 'txn, 'session>, ExecutionError> {
     let mut statement = reader.statement.borrow_mut();
     statement.validate(table, Access::Select)?;
     let catalog = statement.session.catalog().map_err(ExecutionError::Catalog)?;

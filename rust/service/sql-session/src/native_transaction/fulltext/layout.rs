@@ -67,13 +67,13 @@ impl Relation {
         }
         let physical = NativeRowLayout {
             columns: columns.iter().map(storage_column).collect(),
-            key_columns,
+            key_columns: u32::try_from(key_columns).map_err(|_| INVALID_PHYSICAL_ROW)?,
         };
         let logical = storage::logical_layout(&physical.columns).ok_or(INVALID_PHYSICAL_ROW)?;
         Ok(Self { id, tablet, version, catalog_version, physical, logical })
     }
 
-    pub(super) fn key_columns(&self) -> usize {
+    pub(super) fn key_columns(&self) -> u32 {
         self.physical.key_columns
     }
 
