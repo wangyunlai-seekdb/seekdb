@@ -34,8 +34,8 @@ pub(super) fn compare(left: &[u8], right: &[u8], pad_space: bool) -> Ordering {
     }
 }
 
-pub(super) fn hash(text: &str, state: &mut impl Hasher) {
-    hash_padded_weights(Scanner::new(text.as_bytes()), UNICODE_WEIGHTS.character(0x20)[0], state);
+pub(super) fn hash(bytes: &[u8], state: &mut impl Hasher) {
+    hash_padded_weights(Scanner::new(bytes), UNICODE_WEIGHTS.character(0x20)[0], state);
 }
 
 fn compare_suffix(first: u16, rest: Scanner<'_>, pad: u16) -> Ordering {

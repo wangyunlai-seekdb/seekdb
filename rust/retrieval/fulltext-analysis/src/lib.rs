@@ -16,11 +16,13 @@ mod config;
 mod dictionary;
 mod ik;
 mod segment;
+mod utf8mb4;
 
 #[cfg(feature = "cxx")]
 mod bridge;
 
 pub use config::{AnalyzerConfig, ConfigError, Parser};
+pub use utf8mb4::NativeTextError;
 
 use std::collections::HashMap;
 use std::ops::Range;
