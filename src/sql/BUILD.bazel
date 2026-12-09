@@ -420,6 +420,7 @@ cc_library(
         "//src/share:schema_model_interface",
         "//src/share:schema_registry",
         "//src/share:system_variable_metadata",
+        "//src/share:tablet_autoincrement_interface",
     ],
     copts = MODULE_CXX_COPTS,
     tags = ["manual"],

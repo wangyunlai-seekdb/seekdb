@@ -34,6 +34,7 @@
 #include "data_plane/tablelock/ob_table_lock.h"
 #include "lib/time/ob_time_utility.h"
 #include "lib/allocator/page_arena.h"
+#include "share/autoincrement/ob_i_tablet_autoincrement_service.h"
 #include "share/rc/ob_server_runtime.h"
 
 namespace oceanbase::sql::binding
@@ -43,6 +44,21 @@ using namespace common;
 using namespace data_plane;
 using namespace share::schema;
 using namespace transaction;
+
+int32_t next_tablet_sequence(table_access::EngineStatement &statement, uint64_t tablet_id,
+    uint64_t &sequence) noexcept
+{
+  const ObTabletID tablet(tablet_id);
+  auto *service = share::server_service<share::ObITabletAutoincrementService>();
+  if (!tablet.is_valid()) {
+    return OB_INVALID_ARGUMENT;
+  } else if (statement.deadline_micros() <= ObTimeUtility::current_time()) {
+    return OB_TIMEOUT;
+  } else if (service == nullptr) {
+    return OB_NOT_INIT;
+  }
+  return service->next_value(tablet, sequence);
+}
 
 struct NativeScanRow::State
 {

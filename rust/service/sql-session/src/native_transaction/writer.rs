@@ -53,6 +53,16 @@ impl StatementWriter for WriteStatement<'_, '_, '_> {
 
     fn insert(&mut self, storage: &StorageTable, row: &[Value]) -> Result<(), ExecutionError> {
         let key = &storage.layout.columns[0];
+        if key.id == catalog_metadata::fulltext::HIDDEN_PRIMARY_KEY
+            && key.data_type == crate::native_bridge::ffi::NativeColumnType::Unsigned64
+        {
+            if !row[0].is_null() {
+                return Err(ExecutionError::InvalidHandle);
+            }
+            let mut row = row.to_vec();
+            row[0] = Value::Unsigned(super::fulltext::next_sequence(&mut self.statement.inner, storage.tablet_id)?);
+            return self.statement.mutate(storage, NativeMutation::Insert, &[], &row, &[]);
+        }
         if !self.generate_ids || !key.autoincrement {
             return self.statement.mutate(storage, NativeMutation::Insert, &[], row, &[]);
         }

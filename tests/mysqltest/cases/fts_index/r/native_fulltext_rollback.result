@@ -1,0 +1,34 @@
+DROP TABLE IF EXISTS fts_tx;
+CREATE TABLE fts_tx(id INT PRIMARY KEY, body VARCHAR(100), title VARCHAR(100),
+FULLTEXT INDEX f_body(body), FULLTEXT INDEX f_title(title));
+INSERT INTO fts_tx VALUES (42, 'database database engine', 'search title');
+BEGIN;
+UPDATE fts_tx SET body='database engine' WHERE id=42;
+SELECT id,body FROM fts_tx WHERE MATCH(body) AGAINST('database');
+id	body
+42	database engine
+UPDATE fts_tx SET body='storage engine' WHERE id=42;
+SELECT id,body FROM fts_tx WHERE MATCH(body) AGAINST('database');
+id	body
+ROLLBACK;
+SELECT id,body FROM fts_tx WHERE MATCH(body) AGAINST('database');
+id	body
+42	database database engine
+BEGIN;
+INSERT INTO fts_tx VALUES (77, 'prior statement', 'search title');
+INSERT INTO fts_tx VALUES (99, 'failed statement', 'search title'), (42, 'duplicate row', 'search title');
+ERROR 23000: Duplicate entry '42' for key 'fts_tx.PRIMARY'
+SELECT id,body FROM fts_tx WHERE MATCH(body) AGAINST('failed');
+id	body
+COMMIT;
+SELECT id,title FROM fts_tx WHERE MATCH(title) AGAINST('search') ORDER BY id;
+id	title
+42	search title
+77	search title
+DELETE FROM fts_tx WHERE id=42;
+SELECT id,body FROM fts_tx WHERE MATCH(body) AGAINST('database');
+id	body
+SELECT id,title FROM fts_tx WHERE MATCH(title) AGAINST('search') ORDER BY id;
+id	title
+77	search title
+DROP TABLE fts_tx;

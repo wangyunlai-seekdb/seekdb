@@ -42,7 +42,7 @@ pub(crate) fn bind(session: &Session, statement: WriteSource<'_>, parameters: bo
         let table = catalog.resolve(
             source.database, source.name, access(kind),
         ).map_err(StatementError::Catalog)?;
-        let mut columns = catalog.columns(&table).map_err(StatementError::Catalog)?;
+        let mut columns = catalog.stored_columns(&table).map_err(StatementError::Catalog)?;
         columns.sort_by_key(|column| (column.key_position == 0, column.key_position, column.id));
         let (mut bound_columns, columns): (Vec<_>, Vec<_>) = columns.iter().map(|column| {
             let bound = catalog_column(column)?;

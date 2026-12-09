@@ -13,6 +13,11 @@
 // limitations under the License.
 
 use fulltext::ranker::DocId;
+use table_access::point_adapter;
+use transactions::SavepointStatement;
+
+use crate::native_bridge::ffi;
+use super::super::{check_code, ExecutionError, INVALID_PHYSICAL_ROW};
 
 /// Match the unsigned order of the physical hidden row key in the ranker.
 pub(super) fn hidden_doc_id(key: u64) -> DocId {
@@ -21,6 +26,31 @@ pub(super) fn hidden_doc_id(key: u64) -> DocId {
 
 pub(super) fn hidden_row_key(id: DocId) -> Option<u64> {
     u64::try_from(u128::from_be_bytes(id)).ok()
+}
+
+pub(in crate::native_transaction) fn next_sequence(
+    statement: &mut SavepointStatement<'_>, tablet: u64,
+) -> Result<u64, ExecutionError> {
+    let mut value = 0;
+    check_code(ffi::next_tablet_sequence(point_adapter::statement(statement), tablet, &mut value))?;
+    if value == 0 {
+        return Err(INVALID_PHYSICAL_ROW);
+    }
+    Ok(value)
+}
+
+pub(super) fn allocate(
+    statement: &mut SavepointStatement<'_>, tablet: u64,
+) -> Result<DocId, ExecutionError> {
+    Ok(tablet_sequence(tablet, next_sequence(statement, tablet)?))
+}
+
+fn tablet_sequence(tablet: u64, sequence: u64) -> DocId {
+    // The storage format copies a native-endian pair of u64s into a binary VARCHAR.
+    let mut key = [0; 16];
+    key[..8].copy_from_slice(&tablet.to_ne_bytes());
+    key[8..].copy_from_slice(&sequence.to_ne_bytes());
+    key
 }
 
 #[cfg(test)]
@@ -40,5 +70,14 @@ mod tests {
         let mut id = hidden_doc_id(42);
         id[7] = 1;
         assert_eq!(hidden_row_key(id), None);
+    }
+
+    #[test]
+    fn the_same_sequence_on_two_tablets_produces_distinct_document_ids() {
+        let first = tablet_sequence(1001, 42);
+        let second = tablet_sequence(1002, 42);
+        assert_ne!(first, second);
+        assert_eq!(&first[8..], &42_u64.to_ne_bytes());
+        assert_eq!(&second[..8], &1002_u64.to_ne_bytes());
     }
 }

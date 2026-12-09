@@ -1,0 +1,27 @@
+# description: Exercise full-text index changes within SQL statement and transaction savepoints.
+
+DROP TABLE IF EXISTS fts_tx;
+CREATE TABLE fts_tx(id INT PRIMARY KEY, body VARCHAR(100), title VARCHAR(100),
+  FULLTEXT INDEX f_body(body), FULLTEXT INDEX f_title(title));
+INSERT INTO fts_tx VALUES (42, 'database database engine', 'search title');
+
+BEGIN;
+UPDATE fts_tx SET body='database engine' WHERE id=42;
+SELECT id,body FROM fts_tx WHERE MATCH(body) AGAINST('database');
+UPDATE fts_tx SET body='storage engine' WHERE id=42;
+SELECT id,body FROM fts_tx WHERE MATCH(body) AGAINST('database');
+ROLLBACK;
+SELECT id,body FROM fts_tx WHERE MATCH(body) AGAINST('database');
+
+BEGIN;
+INSERT INTO fts_tx VALUES (77, 'prior statement', 'search title');
+--error ER_DUP_ENTRY
+INSERT INTO fts_tx VALUES (99, 'failed statement', 'search title'), (42, 'duplicate row', 'search title');
+SELECT id,body FROM fts_tx WHERE MATCH(body) AGAINST('failed');
+COMMIT;
+SELECT id,title FROM fts_tx WHERE MATCH(title) AGAINST('search') ORDER BY id;
+
+DELETE FROM fts_tx WHERE id=42;
+SELECT id,body FROM fts_tx WHERE MATCH(body) AGAINST('database');
+SELECT id,title FROM fts_tx WHERE MATCH(title) AGAINST('search') ORDER BY id;
+DROP TABLE fts_tx;

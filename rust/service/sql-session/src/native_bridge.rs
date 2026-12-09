@@ -501,6 +501,8 @@ pub(crate) mod ffi {
 
         #[namespace = "oceanbase::table_access"]
         type EngineStatement = table_access::point_adapter::EngineStatement;
+        fn next_tablet_sequence(statement: Pin<&mut EngineStatement>, tablet_id: u64,
+            sequence: &mut u64) -> i32;
         type NativeScanRow;
         type ScanSnapshot;
         fn capture_scan_snapshot(statement: &EngineStatement, code: &mut i32) -> UniquePtr<ScanSnapshot>;

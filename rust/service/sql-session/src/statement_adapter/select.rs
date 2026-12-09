@@ -41,7 +41,7 @@ impl ReadCatalog for AuthorizedCatalog<'_> {
             source.name,
             Access::Select,
         )?;
-        let mut physical = self.0.columns(&table)?;
+        let mut physical = self.0.stored_columns(&table)?;
         let ann_indexes = if physical.iter().any(|column| {
             column.visible && column.data_type == crate::native_bridge::ffi::NativeColumnType::Other
         }) {

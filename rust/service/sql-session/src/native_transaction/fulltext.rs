@@ -14,6 +14,10 @@
 
 mod document;
 mod layout;
+mod maintenance;
+
+pub(super) use document::next_sequence;
+pub(super) use maintenance::Writes;
 
 use catalog_metadata::fulltext::{Definition, DocumentId};
 use cxx::UniquePtr;

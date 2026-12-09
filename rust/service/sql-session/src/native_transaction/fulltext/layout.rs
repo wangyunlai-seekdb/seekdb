@@ -17,13 +17,15 @@
 
 use catalog_metadata::fulltext::IndexTable;
 use cxx::UniquePtr;
-use row_data::RowLayout;
+use row_data::{RowLayout, Value};
+use table_access::point_adapter;
 use table_scan::{IndexKey, Scan, ScanRequest};
 use transactions::SavepointStatement;
 
-use crate::native_bridge::ffi::{NativeColumnDefinition, NativeRowLayout, NativeScanRow};
-use crate::native_catalog::{adapt_column, storage_column, Catalog, Table};
-use super::super::{check_code, storage::{self, RowRef}, ExecutionError, INVALID_PHYSICAL_ROW};
+use crate::native_bridge::ffi::{write_native_row, NativeColumnDefinition, NativeMutation, NativeRowLayout,
+    NativeRowWrite, NativeScanRow};
+use crate::native_catalog::{storage_column, Catalog, Table};
+use super::super::{check_code, storage::{self, RowRef}, write_cell, ExecutionError, INVALID_PHYSICAL_ROW};
 
 pub(super) struct Relation {
     id: u64,
@@ -38,12 +40,7 @@ impl Relation {
     pub(super) fn base(catalog: &Catalog<'_>, table: &Table, tablet: u64)
         -> Result<Self, ExecutionError>
     {
-        const VIRTUAL_GENERATED: u64 = 1;
-        let columns = catalog.column_definitions(table).map_err(ExecutionError::Catalog)?;
-        let columns = columns.into_iter()
-            .filter(|column| column.storage.flags & VIRTUAL_GENERATED == 0)
-            .map(adapt_column)
-            .collect();
+        let columns = catalog.stored_columns(table).map_err(ExecutionError::Catalog)?;
         Self::new(table.id(), tablet, table.version(), table.catalog_version(), columns)
     }
 
@@ -75,6 +72,14 @@ impl Relation {
 
     pub(super) fn key_columns(&self) -> u32 {
         self.physical.key_columns
+    }
+
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn column_count(&self) -> usize {
+        self.physical.columns.len()
     }
 
     pub(super) fn slot(&self, id: u64) -> Result<usize, ExecutionError> {
@@ -116,5 +121,19 @@ impl Relation {
         } else {
             Ok(None)
         }
+    }
+
+    pub(super) fn change(
+        &self, statement: &mut SavepointStatement<'_>, mutation: NativeMutation,
+        before: &[&Value], after: &[&Value], updated_columns: &[u64],
+    ) -> Result<(), ExecutionError> {
+        let before = before.iter().map(|value| write_cell(value)).collect::<Result<Vec<_>, _>>()?;
+        let after = after.iter().map(|value| write_cell(value)).collect::<Result<Vec<_>, _>>()?;
+        let request = NativeRowWrite {
+            table_id: self.id, tablet_id: self.tablet, catalog_version: self.catalog_version,
+            table_version: self.version, local_index: true, creating_index: false, mutation,
+            before: &before, after: &after, updated_columns,
+        };
+        check_code(write_native_row(point_adapter::statement(statement), &request, &self.physical))
     }
 }

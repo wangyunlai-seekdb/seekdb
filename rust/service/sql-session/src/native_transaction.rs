@@ -28,7 +28,8 @@ use crate::native_bridge::ffi::{
     NativeScanRow, NativeWriteCell, NativeWriteCellKind, get_native_point,
     insert_native_point, update_native_point, write_native_row,
 };
-use crate::native_catalog::{Access, CatalogError, NativeIndexFact, Session, Table, point_layout, row_columns, storage_column};
+use crate::native_catalog::{Access, CatalogError, NativeIndexFact, Session, Table, is_hidden_row_key,
+    point_layout, row_columns, storage_column};
 
 pub mod storage;
 mod ann;
@@ -110,6 +111,7 @@ pub(crate) struct StorageTable {
     layout: NativeRowLayout,
     row_layout: RowLayout,
     indexes: Vec<(IndexStorage, usize)>,
+    fulltext: Option<fulltext::Writes>,
 }
 
 pub(crate) struct IndexStorage {
@@ -301,9 +303,10 @@ impl Statement<'_, '_> {
     fn storage_table(&self, table: &Table, maintain_indexes: bool) -> Result<StorageTable, ExecutionError> {
         let mut catalog = self.session.catalog().map_err(ExecutionError::Catalog)?;
         let tablet_id = catalog.require_base_storage(table, true).map_err(ExecutionError::Catalog)?;
-        let mut columns = catalog.columns(table).map_err(ExecutionError::Catalog)?;
+        let mut columns = catalog.stored_columns(table).map_err(ExecutionError::Catalog)?;
         if columns.iter().any(|column| {
-            !column.visible || column.generated || (column.storage.autoincrement && column.key_position != 1)
+            (!column.visible && !is_hidden_row_key(column))
+                || column.generated || (column.storage.autoincrement && column.key_position != 1)
                 || column.data_type == NativeColumnType::Other
         }) {
             return Err(ExecutionError::Catalog(CatalogError::UnsupportedTable));
@@ -312,7 +315,8 @@ impl Statement<'_, '_> {
         let Some(key) = columns.first().filter(|column| column.key_position == 1) else {
             return Err(ExecutionError::Catalog(CatalogError::UnsupportedTable));
         };
-        if !is_signed_type(key.data_type) || columns[1..].iter().any(|column| column.key_position != 0) {
+        if !(is_signed_type(key.data_type) || is_hidden_row_key(key))
+            || columns[1..].iter().any(|column| column.key_position != 0) {
             return Err(ExecutionError::Catalog(CatalogError::UnsupportedTable));
         }
         let layout = NativeRowLayout {
@@ -322,8 +326,17 @@ impl Statement<'_, '_> {
         let row_layout = storage::logical_layout(&layout.columns)
             .ok_or(ExecutionError::Catalog(CatalogError::UnsupportedTable))?;
         let mut indexes = Vec::new();
+        let mut fulltext = None;
         if maintain_indexes {
-            for fact in catalog.indexes(table).map_err(ExecutionError::Catalog)? {
+            let facts = catalog.indexes(table).map_err(ExecutionError::Catalog)?;
+            if facts.iter().any(|fact| !fact.ordinary_local) {
+                let definitions = catalog.fulltext_definitions(table).map_err(ExecutionError::Catalog)?;
+                fulltext = fulltext::Writes::open(&catalog, table, &layout, definitions)?;
+            }
+            for fact in facts {
+                if fulltext.as_ref().is_some_and(|plan| plan.owns_index(fact.id)) {
+                    continue;
+                }
                 let index = Self::index_storage(&catalog, fact, key.id as u64)
                     .map_err(ExecutionError::Catalog)?
                     .ok_or(ExecutionError::Catalog(CatalogError::UnsupportedTable))?;
@@ -336,7 +349,7 @@ impl Statement<'_, '_> {
         }
         Ok(StorageTable {
             id: table.id(), tablet_id, catalog_version: table.catalog_version(),
-            table_version: table.version(), layout, row_layout, indexes,
+            table_version: table.version(), layout, row_layout, indexes, fulltext,
         })
     }
 
@@ -390,6 +403,9 @@ impl Statement<'_, '_> {
                 let insert = NativeRowWrite { mutation: NativeMutation::Insert, after: &fields, ..request };
                 check_code(write_native_row(point_adapter::statement(&mut self.inner), &insert, &index.layout))?;
             }
+        }
+        if let Some(fulltext) = &storage.fulltext {
+            fulltext.mutate(&mut self.inner, storage.tablet_id, before, after)?;
         }
         Ok(())
     }

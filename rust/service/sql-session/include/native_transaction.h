@@ -30,6 +30,8 @@ class EngineStatement;
 namespace oceanbase::sql::binding
 {
 int32_t mysql_datetime_epoch(int64_t storage, int64_t &epoch) noexcept;
+int32_t next_tablet_sequence(table_access::EngineStatement &statement, uint64_t tablet_id,
+    uint64_t &sequence) noexcept;
 struct NativeIntegerRow;
 
 struct NativeAnnIndex;

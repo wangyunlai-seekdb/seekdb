@@ -381,6 +381,20 @@ impl Catalog<'_, EngineSnapshot> {
         self.columns_at(table.id(), table.version())
     }
 
+    /// Exclude internal FTS expressions on existing base tables. Their materialized
+    /// values are in the auxiliary layouts, never in the stored base row.
+    pub(crate) fn stored_columns(&self, table: &Table) -> Result<Vec<NativeColumnDefinition>, CatalogError> {
+        use catalog_metadata::fulltext::{DOC_LENGTH_PREFIX, DOCUMENT_ID_FLAG, WORD_COUNT_PREFIX, WORD_SEGMENT_FLAG};
+        const VIRTUAL_GENERATED: u64 = 1;
+        Ok(self.column_definitions(table)?.into_iter().filter(|column| {
+            let flags = column.storage.flags;
+            !(column.storage.hidden && flags & VIRTUAL_GENERATED != 0
+                && (flags & (WORD_SEGMENT_FLAG | DOCUMENT_ID_FLAG) != 0
+                    || column.name.starts_with(WORD_COUNT_PREFIX)
+                    || column.name.starts_with(DOC_LENGTH_PREFIX)))
+        }).map(columns::adapt).collect())
+    }
+
     pub(crate) fn fulltext_indexes(&mut self, table: &Table) -> Result<Vec<catalog_metadata::FulltextIndex>, CatalogError> {
         self.validate(table, Access::Select)?;
         Ok(self.fulltext_definitions(table)?.into_iter().filter_map(|definition| {
@@ -524,6 +538,12 @@ pub(crate) fn storage_column(
     storage.nullable_for_read = column.nullable && !column.not_null_relied && !column.not_null_validated;
     storage.nullable_for_write = column.nullable && !column.not_null_enabled;
     storage
+}
+
+pub(crate) fn is_hidden_row_key(column: &NativeColumnDefinition) -> bool {
+    column.id as u64 == catalog_metadata::fulltext::HIDDEN_PRIMARY_KEY
+        && !column.visible && column.key_position == 1
+        && column.data_type == NativeColumnType::Unsigned64
 }
 
 impl<S: SnapshotSource> Catalog<'_, S> {

@@ -19,7 +19,7 @@ use sql_types::column::{BINARY_COLLATION, ScalarType, UTF8MB4_GENERAL_CI};
 use sql_types::IntegerType;
 
 use crate::native_bridge::ffi::{NativeColumnDefinition, NativeColumnType};
-use crate::native_catalog::CatalogError;
+use crate::native_catalog::{is_hidden_row_key, CatalogError};
 use super::StatementError;
 
 pub(crate) fn catalog_column(column: &NativeColumnDefinition) -> Result<catalog::Column, StatementError> {
@@ -28,6 +28,9 @@ pub(crate) fn catalog_column(column: &NativeColumnDefinition) -> Result<catalog:
         NativeColumnType::Utf8mb4CharGeneralCi => ScalarType::Character,
         NativeColumnType::Timestamp => ScalarType::Timestamp,
         NativeColumnType::MysqlDateTime => ScalarType::MysqlDateTime,
+        NativeColumnType::Unsigned64 if is_hidden_row_key(column) => {
+            ScalarType::Integer(IntegerType::Unsigned(sql_types::IntegerWidth::Bits64))
+        }
         kind => ScalarType::Integer(IntegerType::Signed(kind.signed_width().ok_or(StatementError::Unsupported)?)),
     };
     catalog_typed_column(column, scalar)
@@ -42,7 +45,13 @@ pub(crate) fn catalog_typed_column(column: &NativeColumnDefinition, scalar: Scal
     Ok(catalog::Column {
         id: u64::try_from(column.id).map_err(|_| StatementError::Catalog(CatalogError::InvalidSnapshot))?,
         name: column.name.clone(), generated: column.generated, auto_increment: column.storage.autoincrement,
-        visibility: if column.visible { ColumnVisibility::Visible } else { ColumnVisibility::Invisible },
+        visibility: if column.visible {
+            ColumnVisibility::Visible
+        } else if is_hidden_row_key(column) {
+            ColumnVisibility::Hidden
+        } else {
+            ColumnVisibility::Invisible
+        },
         not_null_for_read: !column.nullable,
         ty: ColumnType {
             scalar, nullable: column.nullable, precision: column.storage.precision, scale: column.storage.scale,
