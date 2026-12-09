@@ -576,17 +576,19 @@ fn write_cell(value: &Value) -> Result<NativeWriteCell<'_>, ExecutionError> {
     Ok(NativeWriteCell {
         kind: NativeWriteCellKind::MysqlDateTime,
         integer: datetime.unwrap_or(STORAGE_ZERO_DATETIME),
+        unsigned_integer: 0,
         bytes: &[],
     })
 }
 
 fn to_write_cell(cell: Cell<'_>) -> NativeWriteCell<'_> {
-    let (kind, integer, bytes) = match cell {
-        Cell::Null => (NativeWriteCellKind::Null, 0, &[][..]),
-        Cell::Signed(integer) => (NativeWriteCellKind::Signed, integer, &[][..]),
-        Cell::Bytes(bytes) => (NativeWriteCellKind::Bytes, 0, bytes),
+    let (kind, integer, unsigned_integer, bytes) = match cell {
+        Cell::Null => (NativeWriteCellKind::Null, 0, 0, &[][..]),
+        Cell::Signed(integer) => (NativeWriteCellKind::Signed, integer, 0, &[][..]),
+        Cell::Unsigned(integer) => (NativeWriteCellKind::Unsigned, 0, integer, &[][..]),
+        Cell::Bytes(bytes) => (NativeWriteCellKind::Bytes, 0, 0, bytes),
     };
-    NativeWriteCell { kind, integer, bytes }
+    NativeWriteCell { kind, integer, unsigned_integer, bytes }
 }
 
 fn read_field(
@@ -596,6 +598,8 @@ fn read_field(
     match (cell, data_type) {
         (Cell::Null, _) if nullable => Ok(cell),
         (Cell::Signed(value), ty) if signed_value_fits(ty, value) => Ok(cell),
+        (Cell::Bytes(bytes), NativeColumnType::Unsigned64) => table_scan::decode_unsigned(bytes)
+            .map(Cell::Unsigned).ok_or(INVALID_PHYSICAL_ROW),
         (Cell::Bytes(_), NativeColumnType::Varbinary) => Ok(cell),
         (Cell::Bytes(bytes), kind) if kind.is_utf8mb4() =>
             std::str::from_utf8(bytes).map(|_| cell).map_err(|_| INVALID_PHYSICAL_ROW),
@@ -621,6 +625,7 @@ fn decode_value(
     Ok(match read_field(cell, data_type, nullable)? {
         Cell::Null => ValueRef::Null,
         Cell::Signed(value) => ValueRef::Signed(value),
+        Cell::Unsigned(value) => ValueRef::Unsigned(value),
         Cell::Bytes(bytes) if data_type.is_utf8mb4() => {
             let bytes = if data_type == NativeColumnType::Utf8mb4CharGeneralCi {
                 let end = bytes.iter().rposition(|&byte| byte != b' ').map_or(0, |index| index + 1);

@@ -180,7 +180,7 @@ pub(crate) mod ffi {
 
     #[derive(Clone)]
     struct NativeRowLayout {
-        // Physical projection order, with rowkey columns first.
+        // All stored columns in physical order, including every rowkey column first.
         columns: Vec<NativeStorageColumn>,
         key_columns: u32,
     }
@@ -237,10 +237,13 @@ pub(crate) mod ffi {
         Full,
         IntegerPoint,
         Range,
+        Key,
+        KeyRange,
     }
 
     enum NativeBoundCellKind {
         Signed,
+        Unsigned,
         Bytes,
         Minimum,
         Maximum,
@@ -249,6 +252,7 @@ pub(crate) mod ffi {
     struct NativeBoundCell<'a> {
         kind: NativeBoundCellKind,
         integer: i64,
+        unsigned_integer: u64,
         bytes: &'a [u8],
     }
 
@@ -261,6 +265,8 @@ pub(crate) mod ffi {
         integer: i64,
         start: &'a [NativeBoundCell<'a>],
         end: &'a [NativeBoundCell<'a>],
+        start_inclusive: bool,
+        end_inclusive: bool,
     }
 
     enum NativeMutation {
@@ -272,6 +278,7 @@ pub(crate) mod ffi {
     enum NativeWriteCellKind {
         Null,
         Signed,
+        Unsigned,
         Bytes,
         MysqlDateTime,
     }
@@ -279,6 +286,7 @@ pub(crate) mod ffi {
     struct NativeWriteCell<'a> {
         kind: NativeWriteCellKind,
         integer: i64,
+        unsigned_integer: u64,
         bytes: &'a [u8],
     }
 
@@ -482,6 +490,7 @@ pub(crate) mod ffi {
         DateTimeResult,
         Timestamp,
         MysqlDateTime,
+        Unsigned64,
     }
 
     #[derive(Clone)]

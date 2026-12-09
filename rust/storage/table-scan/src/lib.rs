@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The synchronous storage contract for ordinary rows and local index keys.
+//! The synchronous storage contract for table rows and ordered storage keys.
 
 pub mod index_search;
 
@@ -22,6 +22,7 @@ pub mod index_search;
 pub enum Cell<'row> {
     Null,
     Signed(i64),
+    Unsigned(u64),
     Bytes(&'row [u8]),
 }
 
@@ -33,6 +34,7 @@ impl<'row> TryFrom<row_data::ValueRef<'row>> for Cell<'row> {
         match value {
             ValueRef::Null => Ok(Self::Null),
             ValueRef::Signed(integer) => Ok(Self::Signed(integer)),
+            ValueRef::Unsigned(integer) => Ok(Self::Unsigned(integer)),
             ValueRef::Text(bytes, _) | ValueRef::Binary(bytes) => Ok(Self::Bytes(bytes)),
             _ => Err(row_data::Error::InvalidRow),
         }
@@ -45,10 +47,17 @@ pub fn decode_signed(bytes: &[u8]) -> Option<i64> {
     Some(i64::from_ne_bytes(bytes.try_into().ok()?))
 }
 
-/// The no-NULL prefix of an equality scan over one secondary index column.
+/// Decode the engine's normalized in-memory unsigned value.
+pub fn decode_unsigned(bytes: &[u8]) -> Option<u64> {
+    Some(u64::from_ne_bytes(bytes.try_into().ok()?))
+}
+
+/// A non-NULL value of a physical key column.
+/// Bytes are interpreted as text or binary using the storage column's metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IndexKey<'key> {
     Signed(i64),
+    Unsigned(u64),
     Bytes(&'key [u8]),
 }
 
@@ -83,6 +92,14 @@ impl<'key> IndexRange<'key> {
     }
 }
 
+/// A full-width interval in the table's physical rowkey order.
+pub struct KeyRange<'key> {
+    pub start: &'key [KeyPart<'key>],
+    pub end: &'key [KeyPart<'key>],
+    pub start_inclusive: bool,
+    pub end_inclusive: bool,
+}
+
 /// A request borrows key bytes through synchronous cursor creation. The
 /// cursor retains its own end points for the scan's entire lifetime.
 pub enum Scan<'key> {
@@ -90,6 +107,9 @@ pub enum Scan<'key> {
     Point(i64),
     PrimaryRange { first: i64, last: i64 },
     Index(IndexRange<'key>),
+    /// Point lookup by all columns of a typed physical rowkey.
+    Key(&'key [IndexKey<'key>]),
+    KeyRange(KeyRange<'key>),
 }
 
 pub struct ScanRequest<'key> {
@@ -103,6 +123,17 @@ pub struct ScanRequest<'key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsigned_storage_values_keep_the_high_bit_and_require_eight_bytes() {
+        let id = u64::MAX - 1;
+        let value = Cell::try_from(row_data::ValueRef::Unsigned(id)).unwrap();
+        assert_eq!(value, Cell::Unsigned(id));
+
+        let bytes = id.to_ne_bytes();
+        assert_eq!(decode_unsigned(&bytes), Some(id));
+        assert_eq!(decode_unsigned(&bytes[..7]), None);
+    }
 
     #[test]
     fn index_bounds_span_primary_key_suffixes_and_preserve_bytes() {

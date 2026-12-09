@@ -54,6 +54,7 @@ struct NativeScanRow::State
   ObObj primary_bounds[2];
   ObStorageDatum range_start[2];
   ObStorageDatum range_end[2];
+  ObSEArray<ObObj, 4> typed_bounds;
   storage::DatumScanRange datum_range;
   ObITabletScan *service = nullptr;
   ObNewRowIterator *iterator = nullptr;
@@ -75,6 +76,7 @@ int native_storage_meta(NativeColumnType kind, ObObjMeta &type) noexcept
     case NativeColumnType::Signed24: type.set_mediumint(); break;
     case NativeColumnType::Signed32: type.set_int32(); break;
     case NativeColumnType::Signed64: type.set_int(); break;
+    case NativeColumnType::Unsigned64: type.set_uint64(); break;
     case NativeColumnType::Timestamp: type.set_timestamp(); break;
     case NativeColumnType::MysqlDateTime: type.set_mysql_datetime(); break;
     case NativeColumnType::Varbinary:
@@ -165,6 +167,13 @@ int configure_scan_column(const NativeStorageColumn &column, ObColumnParam &para
       if (expression || string_column) {
         value.set_varchar(data, bytes.size());
         value.set_collation_type(expression ? CS_TYPE_UTF8MB4_BIN : type.get_collation_type());
+      } else if (column.data_type == NativeColumnType::Unsigned64) {
+        uint64_t number = 0;
+        const auto parsed = std::from_chars(data, data + bytes.size(), number);
+        if (parsed.ec != std::errc{} || parsed.ptr != data + bytes.size()) {
+          return OB_ERR_UNEXPECTED;
+        }
+        value.set_uint64(number);
       } else {
         int64_t number = 0;
         const auto parsed = std::from_chars(data, data + bytes.size(), number);
@@ -192,7 +201,8 @@ int init_row_projection(uint64_t table_id, const NativeRowLayout &layout,
   ObSEArray<ObColumnParam *, 2> params;
   ObSEArray<ObColExtend, 2> extensions;
   int ret = OB_SUCCESS;
-  if (layout.key_columns == 0 || layout.key_columns > layout.columns.size()) {
+  if (layout.key_columns == 0 || layout.key_columns > layout.columns.size()
+      || layout.key_columns > OB_MAX_ROWKEY_COLUMN_NUMBER) {
     return OB_INVALID_ARGUMENT;
   }
   for (const auto &column : layout.columns) {
@@ -313,6 +323,104 @@ int encode_bound_cell(const NativeBoundCell &cell, ObIAllocator &arena, ObStorag
       return OB_INVALID_ARGUMENT;
   }
   return OB_SUCCESS;
+}
+
+int encode_key_value(const NativeBoundCell &cell, NativeColumnType kind, ObIAllocator &arena,
+    bool is_range, ObObj &out)
+{
+  int ret = OB_SUCCESS;
+  switch (cell.kind) {
+    case NativeBoundCellKind::Signed:
+      ret = encode_native_integer(kind, cell.integer, out);
+      break;
+    case NativeBoundCellKind::Unsigned:
+      if (kind != NativeColumnType::Unsigned64) {
+        ret = OB_INVALID_ARGUMENT;
+      } else {
+        out.set_uint64(cell.unsigned_integer);
+      }
+      break;
+    case NativeBoundCellKind::Bytes: {
+      ObObjMeta type;
+      ObString bytes;
+      if (cell.bytes.size() > INT32_MAX) {
+        ret = OB_INVALID_ARGUMENT;
+      } else if (OB_FAIL(native_storage_meta(kind, type))) {
+      } else if (!ob_is_string_type(type.get_type())) {
+        ret = OB_INVALID_ARGUMENT;
+      } else if (cell.bytes.empty()) {
+        out.set_string(type.get_type(), ObString(0, reinterpret_cast<const char *>(&EMPTY_PAYLOAD)));
+        out.set_meta_type(type);
+      } else if (OB_FAIL(ob_write_string(arena, ObString(static_cast<int32_t>(cell.bytes.size()),
+          reinterpret_cast<const char *>(cell.bytes.data())), bytes))) {
+      } else {
+        out.set_string(type.get_type(), bytes);
+        out.set_meta_type(type);
+      }
+      break;
+    }
+    case NativeBoundCellKind::Minimum:
+      if (is_range) {
+        out.set_min_value();
+      } else {
+        ret = OB_INVALID_ARGUMENT;
+      }
+      break;
+    case NativeBoundCellKind::Maximum:
+      if (is_range) {
+        out.set_max_value();
+      } else {
+        ret = OB_INVALID_ARGUMENT;
+      }
+      break;
+    default:
+      ret = OB_INVALID_ARGUMENT;
+      break;
+  }
+  return ret;
+}
+
+int add_typed_bound(const NativeScanRequest &request, const NativeRowLayout &layout,
+    ObIAllocator &arena, ObIArray<ObObj> &bounds, storage::ObTableScanParam &scan)
+{
+  const bool is_point = request.kind == NativeScanKind::Key;
+  const auto width = layout.key_columns;
+  if (request.start.size() != width || request.end.size() != (is_point ? 0 : width)) {
+    return OB_INVALID_ARGUMENT;
+  }
+  const auto append = [&](rust::Slice<const NativeBoundCell> cells) {
+    int ret = OB_SUCCESS;
+    for (size_t i = 0; OB_SUCC(ret) && i < cells.size(); ++i) {
+      ObObj value;
+      if (OB_FAIL(encode_key_value(cells[i], layout.columns[i].data_type, arena, !is_point, value))) {
+      } else if (OB_FAIL(bounds.push_back(value))) {
+      }
+    }
+    return ret;
+  };
+  int ret = OB_SUCCESS;
+  if (OB_FAIL(append(request.start))) {
+  } else if (!is_point && OB_FAIL(append(request.end))) {
+  } else {
+    // Use the physical column metadata for comparison at every key position.
+    ObNewRange range;
+    range.table_id_ = request.table_id;
+    range.start_key_.assign(&bounds.at(0), width);
+    range.end_key_.assign(&bounds.at(is_point ? 0 : width), width);
+    if (is_point || request.start_inclusive) {
+      range.border_flag_.set_inclusive_start();
+    } else {
+      range.border_flag_.unset_inclusive_start();
+    }
+    if (is_point || request.end_inclusive) {
+      range.border_flag_.set_inclusive_end();
+    } else {
+      range.border_flag_.unset_inclusive_end();
+    }
+    scan.is_get_ = is_point;
+    ret = scan.key_ranges_.push_back(range);
+  }
+  return ret;
 }
 
 } // namespace
@@ -564,7 +672,8 @@ std::unique_ptr<NativeScanRow> scan_native_rows(table_access::EngineStatement &s
   } else if (request.kind == NativeScanKind::IntegerPoint) {
     const auto type = layout.columns[0].data_type;
     ObObjMeta meta;
-    if (layout.key_columns != 1 || native_storage_meta(type, meta) != OB_SUCCESS || !meta.is_integer_type()) {
+    if (layout.key_columns != 1 || type == NativeColumnType::Unsigned64
+        || native_storage_meta(type, meta) != OB_SUCCESS || !meta.is_integer_type()) {
       ret = OB_INVALID_ARGUMENT;
     } else {
       scan.is_get_ = true;
@@ -602,6 +711,10 @@ std::unique_ptr<NativeScanRow> scan_native_rows(table_access::EngineStatement &s
         scan.datum_scan_range_ = &state->datum_range;
       }
     }
+  } else if (request.kind == NativeScanKind::Key || request.kind == NativeScanKind::KeyRange) {
+    ret = add_typed_bound(request, layout, state->arena, state->typed_bounds, scan);
+  } else if (request.kind != NativeScanKind::Full) {
+    ret = OB_INVALID_ARGUMENT;
   }
   if (OB_SUCC(ret)) {
     ret = start_scan(statement, request.table_id, request.tablet_id, request.catalog_version,
@@ -667,9 +780,15 @@ int32_t write_native_row(table_access::EngineStatement &statement, const NativeR
     for (size_t i = 0; code == OB_SUCCESS && i < cells.size(); ++i) {
       auto &datum = row.storage_datums_[i];
       const auto &cell = cells[i];
+      const bool unsigned_column = layout.columns[i].data_type == NativeColumnType::Unsigned64;
+      if (cell.kind != NativeWriteCellKind::Null
+          && unsigned_column != (cell.kind == NativeWriteCellKind::Unsigned)) {
+        return OB_INVALID_ARGUMENT;
+      }
       switch (cell.kind) {
         case NativeWriteCellKind::Null: datum.set_null(); break;
         case NativeWriteCellKind::Signed: datum.set_int(cell.integer); break;
+        case NativeWriteCellKind::Unsigned: datum.set_uint(cell.unsigned_integer); break;
         case NativeWriteCellKind::MysqlDateTime: {
           ObMySQLDateTime datetime;
           code = ObTimeConverter::datetime_to_mdatetime(cell.integer, datetime);

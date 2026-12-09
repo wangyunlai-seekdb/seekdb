@@ -35,44 +35,71 @@ pub(super) fn open_scan(
 ) -> UniquePtr<NativeScanRow> {
     let primary;
     let index;
-    let (kind, integer, start, end) = match &request.scan {
-        Scan::All => (NativeScanKind::Full, 0, &[][..], &[][..]),
-        Scan::Point(key) => (NativeScanKind::IntegerPoint, *key, &[][..], &[][..]),
+    let typed_start;
+    let typed_end;
+    let mut native = NativeScanRequest {
+        table_id: request.table_id,
+        tablet_id: request.tablet_id,
+        catalog_version: request.catalog_version,
+        table_version: request.table_version,
+        kind: NativeScanKind::Full,
+        integer: 0,
+        start: &[],
+        end: &[],
+        start_inclusive: true,
+        end_inclusive: true,
+    };
+    match &request.scan {
+        Scan::All => {}
+        Scan::Point(key) => {
+            native.kind = NativeScanKind::IntegerPoint;
+            native.integer = *key;
+        }
         Scan::PrimaryRange { first, last } => {
             primary = (
                 bound_cell(KeyPart::Value(IndexKey::Signed(*first))),
                 bound_cell(KeyPart::Value(IndexKey::Signed(*last))),
             );
-            (NativeScanKind::Range, 0, std::slice::from_ref(&primary.0), std::slice::from_ref(&primary.1))
+            native.kind = NativeScanKind::Range;
+            native.start = std::slice::from_ref(&primary.0);
+            native.end = std::slice::from_ref(&primary.1);
         }
         Scan::Index(range) => {
             index = (range.start().map(bound_cell), range.end().map(bound_cell));
-            (NativeScanKind::Range, 0, &index.0[..], &index.1[..])
+            native.kind = NativeScanKind::Range;
+            native.start = &index.0;
+            native.end = &index.1;
         }
-    };
-    let request = NativeScanRequest {
-        table_id: request.table_id,
-        tablet_id: request.tablet_id,
-        catalog_version: request.catalog_version,
-        table_version: request.table_version,
-        kind,
-        integer,
-        start,
-        end,
-    };
-    scan_native_rows(point_adapter::statement(statement), &request, layout, code)
+        Scan::Key(key) => {
+            typed_start = key.iter().copied().map(KeyPart::Value).map(bound_cell).collect::<Vec<_>>();
+            native.kind = NativeScanKind::Key;
+            native.start = &typed_start;
+        }
+        Scan::KeyRange(range) => {
+            typed_start = range.start.iter().copied().map(bound_cell).collect::<Vec<_>>();
+            typed_end = range.end.iter().copied().map(bound_cell).collect::<Vec<_>>();
+            native.kind = NativeScanKind::KeyRange;
+            native.start = &typed_start;
+            native.end = &typed_end;
+            native.start_inclusive = range.start_inclusive;
+            native.end_inclusive = range.end_inclusive;
+        }
+    }
+    scan_native_rows(point_adapter::statement(statement), &native, layout, code)
 }
 
 fn bound_cell(part: KeyPart<'_>) -> NativeBoundCell<'_> {
-    let (kind, integer, bytes) = match part {
-        KeyPart::Minimum => (NativeBoundCellKind::Minimum, 0, &[][..]),
-        KeyPart::Maximum => (NativeBoundCellKind::Maximum, 0, &[][..]),
-        KeyPart::Value(IndexKey::Signed(value)) => (NativeBoundCellKind::Signed, value, &[][..]),
-        KeyPart::Value(IndexKey::Bytes(bytes)) => (NativeBoundCellKind::Bytes, 0, bytes),
+    let (kind, integer, unsigned_integer, bytes) = match part {
+        KeyPart::Minimum => (NativeBoundCellKind::Minimum, 0, 0, &[][..]),
+        KeyPart::Maximum => (NativeBoundCellKind::Maximum, 0, 0, &[][..]),
+        KeyPart::Value(IndexKey::Signed(value)) => (NativeBoundCellKind::Signed, value, 0, &[][..]),
+        KeyPart::Value(IndexKey::Unsigned(value)) => (NativeBoundCellKind::Unsigned, 0, value, &[][..]),
+        KeyPart::Value(IndexKey::Bytes(bytes)) => (NativeBoundCellKind::Bytes, 0, 0, bytes),
     };
     NativeBoundCell {
         kind,
         integer,
+        unsigned_integer,
         bytes,
     }
 }
@@ -163,6 +190,7 @@ pub(crate) fn logical_type(
                 SqlType::Varchar(ty)
             }
         }
+        NativeColumnType::Unsigned64 => SqlType::Integer(IntegerType::Unsigned(sql_types::IntegerWidth::Bits64)),
         kind => SqlType::Integer(IntegerType::Signed(kind.signed_width()?)),
     })
 }
