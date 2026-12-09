@@ -343,7 +343,11 @@ pub(crate) mod ffi {
         size: u32,
         precision: i16,
         scale: i16,
-        key: bool,
+        rowkey_position: i64,
+        index_position: i64,
+        collation_id: i64,
+        flags: u64,
+        hidden: bool,
         nullable: bool,
     }
 
@@ -357,6 +361,10 @@ pub(crate) mod ffi {
         database: Vec<u8>,
         table: Vec<u8>,
         sql: Vec<u8>,
+        table_mode: i32,
+        rowkey_columns: i64,
+        index_columns: i64,
+        index_type: i64,
         columns: Vec<NativeCreateColumn>,
         index_base_id: u64,
         index_base_version: i64,

@@ -9,6 +9,7 @@ cxx = "=1.0.202"
 binding = { workspace = true }
 catalog-metadata = { workspace = true }
 executor = { workspace = true }
+fulltext-analysis = { workspace = true }
 bound-statement = { workspace = true }
 planner = { workspace = true }
 parser = { workspace = true }

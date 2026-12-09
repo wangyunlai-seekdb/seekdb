@@ -18,7 +18,7 @@
 use catalog_metadata::column_history::{ColumnDefinition, ColumnKind};
 use catalog_metadata::fulltext::{
     AuxiliaryKind, DOC_LENGTH_PREFIX, DOCUMENT_ID_FLAG, Definition, DocumentId, HIDDEN_PRIMARY_KEY,
-    IndexTable, PostingColumns, WORD_COUNT_PREFIX, WORD_SEGMENT_FLAG, document_word_name,
+    IndexTable, PostingColumns, WORD_COUNT_PREFIX, WORD_SEGMENT_FLAG, decode_source_columns, document_word_name,
 };
 
 use crate::columns::{self, ColumnHistoryError};
@@ -35,6 +35,7 @@ struct Auxiliary {
     name: Vec<u8>,
     parser_name: Vec<u8>,
     parser_properties: Vec<u8>,
+    source: Option<Vec<u64>>,
 }
 
 /// The base and every physical index layout are resolved at the same schema cutoff.
@@ -91,7 +92,7 @@ fn read_auxiliary(
     const FIELDS: &[&str] = &[
         "table_id", "schema_version", "is_deleted", "data_table_id", "tablet_id",
         "part_level", "table_name", "parser_name", "parser_properties", "index_status",
-        "index_attributes_set", "database_id",
+        "index_attributes_set", "database_id", "index_params",
     ];
     let key = i64::try_from(id).map_err(|_| Error::InvalidData)?;
     tables::find_table_revision(statement, key, cutoff, FIELDS, |row| {
@@ -115,12 +116,19 @@ fn read_auxiliary(
         }
         let catalog_name = row.bytes(6)?.ok_or(Error::NullValue)?;
         let name = tables::index_name(catalog_name).ok_or(Error::InvalidData)?;
+        let parameters = row.bytes(12)?.unwrap_or_default();
+        let source = if kind == AuxiliaryKind::Inverted && !parameters.is_empty() {
+            Some(decode_source_columns(parameters).ok_or(Error::InvalidData)?)
+        } else {
+            None
+        };
         Ok(Some(Auxiliary {
             kind,
             table: IndexTable { id, version, tablet: tablet as u64, readable, writable },
             name: name.to_vec(),
             parser_name: row.bytes(7)?.unwrap_or_default().to_vec(),
             parser_properties: row.bytes(8)?.unwrap_or_default().to_vec(),
+            source,
         }))
     }).map(Option::flatten)
 }
@@ -173,7 +181,17 @@ fn assemble(
         if reverse != (postings, collation, doc_representation) {
             return Err(Error::InvalidData);
         }
-        let source = source_columns(base_columns, postings.word, collation)?;
+        let source = match &entry.source {
+            Some(source) => {
+                if source.iter().any(|&id| !base_columns.iter().any(|column| column.storage.id == id
+                    && !column.storage.hidden && column.storage.collation_id == i64::from(collation)))
+                {
+                    return Err(Error::InvalidData);
+                }
+                source.clone()
+            }
+            None => source_columns(base_columns, postings.word, collation)?,
+        };
         let document_id = match (postings.document, doc_representation) {
             (HIDDEN_PRIMARY_KEY, ColumnKind::Unsigned64) if base_key == [HIDDEN_PRIMARY_KEY] => {
                 DocumentId::HiddenPrimaryKey
@@ -362,6 +380,7 @@ mod tests {
             name: name.to_vec(),
             parser_name: Vec::new(),
             parser_properties: Vec::new(),
+            source: None,
         }
     }
 
@@ -438,5 +457,23 @@ mod tests {
             assemble(600, &[key, body, word], &[forward, unrelated], |_| unreachable!()),
             Err(Error::InvalidData)
         );
+    }
+
+    #[test]
+    fn rust_source_definition_needs_only_user_columns_and_the_hidden_key_on_the_base() {
+        let key = column(HIDDEN_PRIMARY_KEY, b"__pk_increment", ColumnKind::Unsigned64, 1);
+        let body = column(16, b"body", ColumnKind::Utf8mb4, 0);
+        let word = source_word(20, b"");
+        let mut index = auxiliary(100, AuxiliaryKind::Inverted, b"search");
+        let payload = catalog_metadata::fulltext::encode_source_columns(&[16]);
+        index.source = decode_source_columns(&payload);
+        let doc_word = auxiliary(101, AuxiliaryKind::DocumentWord, b"search_fts_doc_word");
+        let read = |table: IndexTable| Ok(postings(&word, &key, table.id == 101));
+        let indexes = assemble(600, &[key.clone(), body], &[index, doc_word], read).unwrap();
+        assert_eq!(indexes[0].columns, [16]);
+        assert_eq!(indexes[0].postings.word, 20);
+        assert!(indexes[0].readable() && indexes[0].writable());
+        assert!(decode_source_columns(b"fts:2:16").is_none());
+        assert!(decode_source_columns(b"fts:1:16,16").is_none());
     }
 }

@@ -1,0 +1,31 @@
+CREATE TABLE native_fts_ddl (
+  id INT PRIMARY KEY,
+  title VARCHAR(80),
+  body VARCHAR(200),
+  FULLTEXT INDEX title_words(title) WITH PARSER ngram PARSER_PROPERTIES=(ngram_token_size=3),
+  FULLTEXT INDEX body_words(body)
+);
+INSERT INTO native_fts_ddl VALUES (42, 'Graph', 'database engine');
+SELECT id, body FROM native_fts_ddl WHERE MATCH(body) AGAINST('database') ORDER BY id;
+id	body
+42	database engine
+SELECT id, title FROM native_fts_ddl WHERE MATCH(title) AGAINST('aph') ORDER BY id;
+id	title
+42	Graph
+DROP INDEX body_words ON native_fts_ddl;
+SELECT id, title FROM native_fts_ddl WHERE MATCH(title) AGAINST('aph') ORDER BY id;
+id	title
+42	Graph
+DROP INDEX title_words ON native_fts_ddl;
+INSERT INTO native_fts_ddl VALUES (108, 'Space', 'storage engine');
+SELECT id, body FROM native_fts_ddl ORDER BY id;
+id	body
+42	database engine
+108	storage engine
+DROP TABLE native_fts_ddl;
+CREATE TABLE native_fts_heap (id INT, body VARCHAR(200), FULLTEXT INDEX body_words(body));
+INSERT INTO native_fts_heap VALUES (108, 'database internals');
+SELECT id, body FROM native_fts_heap WHERE MATCH(body) AGAINST('database') ORDER BY id;
+id	body
+108	database internals
+DROP TABLE native_fts_heap;

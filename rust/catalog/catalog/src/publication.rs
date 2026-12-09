@@ -18,6 +18,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use catalog_metadata::change::{DatabaseDefinition, ObjectId, RelationDefinition, RelationRemoval};
+use catalog_metadata::fulltext::{self, AuxiliaryKind, DocumentId, IndexTable};
 use catalog_metadata::name_matches;
 use transactions::{SavepointStatement, WriteTransaction};
 
@@ -189,7 +190,7 @@ impl<'tx> CatalogEdit<'_, 'tx> {
     ) -> Result<StagedRelation<'def>> {
         let statement = Statement::from_handle(self.statement.handle());
         let reader = statement.reader();
-        if let Some(base) = definition.base {
+        if let Some(base) = definition.base() {
             visit_indexes(&reader, base.0, self.base_version, |table| {
                 let name = table.index_name().ok_or(Error::InvalidData)?;
                 if name_matches(false, name, &definition.name) {
@@ -224,7 +225,7 @@ impl<'tx> CatalogEdit<'_, 'tx> {
         Ok(relation)
     }
 
-    /// Stage deletion of one ordinary table and its local indexes.
+    /// Stage deletion of one table and its supported local indexes.
     /// The caller must remove the resulting tablets in this same transaction.
     pub fn drop_table(&mut self, id: ObjectId, expected: i64, sql: &[u8]) -> Result<Vec<u64>> {
         use table_access::relations::Relation;
@@ -238,7 +239,8 @@ impl<'tx> CatalogEdit<'_, 'tx> {
         }
 
         let auxiliaries = auxiliary_tables(&reader, id.0, self.base_version)?;
-        if auxiliaries.iter().any(|table| !matches!(table.kind, AuxiliaryTableKind::Index) || table.index_type != 1) {
+        if auxiliaries.iter().any(|table| !matches!(table.kind, AuxiliaryTableKind::Index)
+            || (table.index_type != 1 && AuxiliaryKind::from_catalog_id(table.index_type).is_none())) {
             return Err(Error::Unsupported);
         }
         let mut ids: Vec<_> = auxiliaries.into_iter().map(|table| table.id).collect();
@@ -275,31 +277,46 @@ impl<'tx> CatalogEdit<'_, 'tx> {
         Ok(tablets)
     }
 
-    /// Stage one available local index and return its tablet for removal.
-    pub fn drop_index(&mut self, base: ObjectId, id: ObjectId, expected: i64, sql: &[u8]) -> Result<u64> {
+    /// Stage one available local index and return all tablets owned by the drop.
+    pub fn drop_index(
+        &mut self, base: ObjectId, base_version: i64, id: ObjectId, expected: i64, sql: &[u8],
+    ) -> Result<Vec<u64>> {
         let statement = Statement::from_handle(self.statement.handle());
-        let mut target = None;
-        visit_definitions(&statement.reader(), self.base_version, Some(&[id.0]), |index| {
+        let reader = statement.reader();
+        let mut selected = None;
+        visit_definitions(&reader, self.base_version, Some(&[id.0]), |index| {
             if index.version != expected || index.data_table != base.0 {
                 return Err(STALE);
             }
-            if !index.is_ordinary_local_index() || !index.is_available_index()
+            if !index.is_available_index()
                 || index.is_partitioned() || index.is_user_hidden() || index.tablet == 0
             {
                 return Err(Error::Unsupported);
             }
-            target = Some(RelationRemoval {
+            let target = RelationRemoval {
                 id,
                 database: index.database,
                 base: Some(base),
                 name: index.name.to_vec(),
                 tablet: index.tablet,
-            });
+            };
+            selected = Some((target, index.index_type));
             Ok(())
         })?;
-        let target = target.ok_or(STALE)?;
-        self.remove_relation(&target, sql)?;
-        Ok(target.tablet)
+        let (target, kind) = selected.ok_or(STALE)?;
+        let objects = match kind {
+            1 => vec![target],
+            kind if AuxiliaryKind::from_catalog_id(kind) == Some(AuxiliaryKind::Inverted) => {
+                fulltext_removals(&reader, base, base_version, self.base_version, id)?
+            }
+            _ => return Err(Error::Unsupported),
+        };
+        let mut tablets = Vec::with_capacity(objects.len());
+        for object in objects {
+            self.remove_relation(&object, sql)?;
+            tablets.push(object.tablet);
+        }
+        Ok(tablets)
     }
 
     /// Stage the catalog deletion of one relation resolved by the caller at
@@ -324,6 +341,105 @@ impl<'tx> CatalogEdit<'_, 'tx> {
         }
         self.version = next;
         Ok(next)
+    }
+}
+
+fn fulltext_removals(
+    reader: &table_access::ReadStatement<'_>,
+    base: ObjectId,
+    base_version: i64,
+    cutoff: i64,
+    id: ObjectId,
+) -> Result<Vec<RelationRemoval>> {
+    let indexes = table_access::fulltext::definitions(reader, base.0, base_version, cutoff)?;
+    let target = indexes.iter().find(|definition| definition.index.id == id.0).ok_or(STALE)?;
+    let mut group = vec![target.index, target.doc_word];
+    if matches!(target.document_id, DocumentId::TabletSequence { .. }) {
+        // Other domain index types may also share the mapping tablets.
+        let auxiliaries = table_access::tables::auxiliary_tables(reader, base.0, cutoff)?;
+        let other_domain = auxiliaries.iter().any(|table| {
+            matches!(table.kind, table_access::tables::AuxiliaryTableKind::Index)
+                && table.index_type != 1 && AuxiliaryKind::from_catalog_id(table.index_type).is_none()
+        });
+        group = fulltext_drop_group(target, &indexes, other_domain);
+    }
+    let ids = group.iter().map(|table| table.id).collect::<Vec<_>>();
+    let mut objects = Vec::with_capacity(group.len());
+    visit_definitions(reader, cutoff, Some(&ids), |index| {
+        let assigned = group.iter().find(|table| table.id == index.id).ok_or(STALE)?;
+        if !index.is_available_index() || index.is_partitioned() || index.is_recycled()
+            || index.data_table != base.0 || index.version != assigned.version
+            || index.tablet != assigned.tablet
+        {
+            return Err(STALE);
+        }
+        objects.push(RelationRemoval {
+            id: ObjectId(index.id),
+            database: index.database,
+            base: Some(base),
+            name: index.name.to_vec(),
+            tablet: index.tablet,
+        });
+        Ok(())
+    })?;
+    if objects.len() != group.len() {
+        return Err(STALE);
+    }
+    Ok(objects)
+}
+
+fn fulltext_drop_group(
+    target: &fulltext::Definition,
+    indexes: &[fulltext::Definition],
+    other_domain: bool,
+) -> Vec<IndexTable> {
+    let mut group = vec![target.index, target.doc_word];
+    if let DocumentId::TabletSequence { rowkey_to_doc, doc_to_rowkey } = target.document_id {
+        let shared = indexes.iter().any(|index| index.index.id != target.index.id
+            && index.document_id == target.document_id);
+        if !shared && !other_domain {
+            group.extend([rowkey_to_doc, doc_to_rowkey]);
+        }
+    }
+    group
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catalog_metadata::fulltext::PostingColumns;
+
+    fn table(id: u64) -> IndexTable {
+        IndexTable { id, version: 101, tablet: id + 500, readable: true, writable: true }
+    }
+
+    fn index(id: u64, document_id: DocumentId) -> fulltext::Definition {
+        fulltext::Definition {
+            index: table(id),
+            doc_word: table(id + 1),
+            base_tablet: 600,
+            base_key: vec![16],
+            name: b"search".to_vec(),
+            columns: vec![17],
+            parser_name: b"space".to_vec(),
+            parser_properties: Vec::new(),
+            collation: 45,
+            postings: PostingColumns { document: 20, word: 21, frequency: 22, length: 23 },
+            document_id,
+        }
+    }
+
+    #[test]
+    fn shared_document_maps_are_released_only_after_the_last_dependent_index() {
+        let rowkey_to_doc = table(101);
+        let doc_to_rowkey = table(102);
+        let document_id = DocumentId::TabletSequence { rowkey_to_doc, doc_to_rowkey };
+        let indexes = [index(103, document_id), index(105, document_id)];
+        let [first, last] = &indexes;
+        assert_eq!(fulltext_drop_group(first, &indexes, false), [first.index, first.doc_word]);
+        assert_eq!(fulltext_drop_group(last, &indexes[1..], false),
+            [last.index, last.doc_word, rowkey_to_doc, doc_to_rowkey]);
+        assert_eq!(fulltext_drop_group(last, &indexes[1..], true), [last.index, last.doc_word]);
     }
 }
 

@@ -11,6 +11,7 @@ rust_library(
     edition = "2021",
     deps = all_crate_deps(normal = True) + [
         "//rust/catalog/catalog-metadata:catalog_metadata",
+        "//rust/retrieval/fulltext-analysis:fulltext_analysis",
         "//rust/shared/row-data:row_data",
         "//rust/shared/sql-types:sql_types",
         "//rust/sql/binding:binding",

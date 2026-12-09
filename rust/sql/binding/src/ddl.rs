@@ -97,6 +97,13 @@ pub fn bind_columns(elements: &[Node]) -> Result<Vec<ColumnDefinition>, ColumnEr
 }
 
 pub fn bind_column_elements<'a>(elements: impl IntoIterator<Item = &'a Node>) -> Result<Vec<ColumnDefinition>, ColumnError> {
+    bind_table_columns(elements, false)
+}
+
+pub fn bind_table_columns<'a>(
+    elements: impl IntoIterator<Item = &'a Node>,
+    allow_hidden_key: bool,
+) -> Result<Vec<ColumnDefinition>, ColumnError> {
     let mut columns: Vec<ColumnDefinition> = Vec::new();
     let mut explicit_nullable = Vec::new();
     let mut table_primary = None;
@@ -214,7 +221,9 @@ pub fn bind_column_elements<'a>(elements: impl IntoIterator<Item = &'a Node>) ->
         columns.iter_mut().find(|column| catalog_metadata::name_matches(false, &column.name, name))
             .ok_or(ColumnError::UnknownColumn)?.key_position = 1;
     }
-    if columns.iter().filter(|column| column.key_position != 0).count() != 1 {
+    let key_count = columns.iter().filter(|column| column.key_position != 0).count();
+    let add_hidden_key = key_count == 0 && allow_hidden_key && !columns.is_empty();
+    if key_count != 1 && !add_hidden_key {
         return Err(ColumnError::Unsupported);
     }
     for (column, explicit_null) in columns.iter_mut().zip(explicit_nullable) {
@@ -227,6 +236,18 @@ pub fn bind_column_elements<'a>(elements: impl IntoIterator<Item = &'a Node>) ->
             }
             column.nullable = false;
         }
+    }
+    if add_hidden_key {
+        use catalog_metadata::fulltext::{HIDDEN_PRIMARY_KEY, HIDDEN_PRIMARY_KEY_NAME};
+        if columns.iter().any(|column| catalog_metadata::name_matches(false, &column.name, HIDDEN_PRIMARY_KEY_NAME)) {
+            return Err(ColumnError::Unsupported);
+        }
+        let mut hidden_key = ColumnDefinition::for_create(
+            HIDDEN_PRIMARY_KEY as i64, HIDDEN_PRIMARY_KEY_NAME.to_vec(), ColumnKind::Unsigned64, 0, 1, false,
+        );
+        hidden_key.visible = false;
+        hidden_key.storage.hidden = true;
+        columns.insert(0, hidden_key);
     }
     Ok(columns)
 }

@@ -72,6 +72,11 @@ pub struct AnalyzerConfig {
     pub(crate) kind: AnalyzerKind,
 }
 
+pub enum ParserPropertyValue<'a> {
+    Integer(i64),
+    Text(&'a str),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AnalyzerKind {
     Space { min: usize, max: usize },
@@ -172,7 +177,28 @@ impl AnalyzerConfig {
     #[cfg(feature = "cxx")]
     pub(crate) fn normalize_ddl(parser: Parser, json: &[u8]) -> Result<String, ConfigError> {
         let config = Self::read(parser, json, true)?;
-        let options = match config.kind {
+        Ok(config.properties(parser))
+    }
+
+    pub fn ddl_properties<'a>(
+        parser: Parser,
+        values: impl IntoIterator<Item = (&'static str, ParserPropertyValue<'a>)>,
+    ) -> Result<String, ConfigError> {
+        let mut options = Map::new();
+        for (name, value) in values {
+            let value = match value {
+                ParserPropertyValue::Integer(value) => Value::from(value),
+                ParserPropertyValue::Text(value) => Value::from(value),
+            };
+            if options.insert(name.to_owned(), value).is_some() {
+                return Err(ConfigError::InvalidOptions);
+            }
+        }
+        Ok(Self::read_options(parser, &options, false)?.properties(parser))
+    }
+
+    fn properties(self, parser: Parser) -> String {
+        let options = match self.kind {
             AnalyzerKind::Space { min, max } | AnalyzerKind::English { min, max } => {
                 serde_json::json!({ "min_token_size": min, "max_token_size": max })
             }
@@ -186,7 +212,7 @@ impl AnalyzerConfig {
                 serde_json::json!({ "ik_mode": if smart { "smart" } else { "max_word" } })
             }
         };
-        Ok(options.to_string())
+        options.to_string()
     }
 
     fn read(parser: Parser, json: &[u8], integers_checked: bool) -> Result<Self, ConfigError> {
@@ -198,6 +224,10 @@ impl AnalyzerConfig {
                 _ => return Err(ConfigError::InvalidOptions),
             }
         };
+        Self::read_options(parser, &options, integers_checked)
+    }
+
+    fn read_options(parser: Parser, options: &Map<String, Value>, integers_checked: bool) -> Result<Self, ConfigError> {
         let allowed: &[&str] = match parser {
             Parser::Space | Parser::English => &["min_token_size", "max_token_size"],
             Parser::Ngram => &["ngram_token_size"],
@@ -210,8 +240,8 @@ impl AnalyzerConfig {
 
         let kind = match parser {
             Parser::Space | Parser::English => {
-                let min = MIN_TOKEN_SIZE.read(&options, integers_checked)?;
-                let max = MAX_TOKEN_SIZE.read(&options, integers_checked)?;
+                let min = MIN_TOKEN_SIZE.read(options, integers_checked)?;
+                let max = MAX_TOKEN_SIZE.read(options, integers_checked)?;
                 if min > max {
                     return Err(ConfigError::TokenSizeRange);
                 }
@@ -222,15 +252,15 @@ impl AnalyzerConfig {
                 }
             }
             Parser::Ngram => {
-                let size = NGRAM_TOKEN_SIZE.read(&options, integers_checked)?;
+                let size = NGRAM_TOKEN_SIZE.read(options, integers_checked)?;
                 AnalyzerKind::Ngram {
                     min: size,
                     max: size,
                 }
             }
             Parser::NgramRange => {
-                let min = MIN_NGRAM_SIZE.read(&options, integers_checked)?;
-                let max = MAX_NGRAM_SIZE.read(&options, integers_checked)?;
+                let min = MIN_NGRAM_SIZE.read(options, integers_checked)?;
+                let max = MAX_NGRAM_SIZE.read(options, integers_checked)?;
                 if min > max {
                     return Err(ConfigError::NgramSizeRange);
                 }

@@ -40,28 +40,24 @@ const LIVE_COLUMNS: &[CatalogTable] = &[ColumnDefinitions, ColumnsByTableAndName
 const COLUMN_REVISIONS: &[CatalogTable] = &[ColumnHistory];
 const ORIGINAL_VERSION: &[CatalogTable] = &[OriginalTableVersion];
 
-fn catalog_type(kind: ColumnKind) -> Result<(i64, i64)> {
-    const BINARY: i64 = 63;
-    const UTF8MB4_GENERAL_CI: i64 = 45;
+fn catalog_type(kind: ColumnKind) -> Result<i64> {
     const VARCHAR: i64 = 22;
     const CHAR: i64 = 23;
     Ok(match kind {
         ColumnKind::Signed(width) => {
-            let kind = match width {
+            match width {
                 IntegerWidth::Bits8 => 1,
                 IntegerWidth::Bits16 => 2,
                 IntegerWidth::Bits24 => 3,
                 IntegerWidth::Bits32 => 4,
                 IntegerWidth::Bits64 => 5,
-            };
-            (kind, BINARY)
+            }
         }
-        ColumnKind::Unsigned64 => (10, BINARY),
-        ColumnKind::Varbinary => (VARCHAR, BINARY),
-        ColumnKind::Utf8mb4 => (VARCHAR, UTF8MB4_GENERAL_CI),
-        ColumnKind::Utf8mb4Char => (CHAR, UTF8MB4_GENERAL_CI),
-        ColumnKind::Timestamp => (18, BINARY),
-        ColumnKind::MysqlDateTime => (42, BINARY),
+        ColumnKind::Unsigned64 => 10,
+        ColumnKind::Varbinary | ColumnKind::Utf8mb4 => VARCHAR,
+        ColumnKind::Utf8mb4Char => CHAR,
+        ColumnKind::Timestamp => 18,
+        ColumnKind::MysqlDateTime => 42,
         ColumnKind::Other => return Err(Error::InvalidArgument),
     })
 }
@@ -74,7 +70,7 @@ pub struct StagedRelation<'a> {
 }
 impl StagedRelation<'_> {
     pub fn catalog_name(&self) -> Cow<'_, [u8]> {
-        if let Some(base) = self.definition.base {
+        if let Some(base) = self.definition.base() {
             let mut name = format!("__idx_{}_", base.0).into_bytes();
             name.extend_from_slice(&self.definition.name);
             Cow::Owned(name)
@@ -91,10 +87,10 @@ pub(crate) fn create(statement: &mut Statement<'_>, relation: &StagedRelation<'_
     let table_id = integer_id(relation.table_id)?;
     let database_id = integer_id(relation.definition.database_id)?;
     let user_id = integer_id(relation.definition.user_id)?;
-    let data_table_id = integer_id(relation.definition.base.map_or(0, |id| id.0))?;
+    let data_table_id = integer_id(relation.definition.base().map_or(0, |id| id.0))?;
     let tablet_id = integer_id(relation.tablet_id)?;
     let revision = Integer(relation.revision);
-    let is_index = relation.definition.base.is_some();
+    let is_index = relation.definition.base().is_some();
     let autoincrement = relation.definition.columns.iter()
         .find(|column| column.storage.autoincrement).map_or(0, |column| column.id);
     let max_column_id = relation.definition
@@ -114,6 +110,9 @@ pub(crate) fn create(statement: &mut Statement<'_>, relation: &StagedRelation<'_
     let one = Integer(1);
     let absent = Integer(-1);
 
+    let parser = relation.definition.parser();
+    let index_parameters = relation.definition.index_parameters();
+    let index_columns = relation.definition.index_columns();
     let mut table_fields = vec![
         ("table_id", Integer(table_id)),
         ("table_name", Bytes(&name)),
@@ -121,8 +120,8 @@ pub(crate) fn create(statement: &mut Statement<'_>, relation: &StagedRelation<'_
         ("table_type", Integer(if is_index { 5 } else { 3 })),
         ("load_type", zero),
         ("def_type", one),
-        ("rowkey_column_num", Integer(if is_index { 2 } else { 1 })),
-        ("index_column_num", Integer(i64::from(is_index))),
+        ("rowkey_column_num", Integer(relation.definition.rowkey_columns())),
+        ("index_column_num", Integer(index_columns)),
         ("max_used_column_id", Integer(integer_id(max_column_id)?)),
         ("session_id", zero),
         ("tablet_size", Integer(128 * 1024 * 1024)),
@@ -139,7 +138,7 @@ pub(crate) fn create(statement: &mut Statement<'_>, relation: &StagedRelation<'_
         ("data_table_id", Integer(data_table_id)),
         ("index_status", Integer(if is_index { 2 } else { 1 })),
         ("progressive_merge_num", zero),
-        ("index_type", Integer(i64::from(is_index))),
+        ("index_type", Integer(relation.definition.index_type())),
         ("index_using_type", zero),
         ("part_level", zero),
         ("part_func_type", zero),
@@ -152,14 +151,14 @@ pub(crate) fn create(statement: &mut Statement<'_>, relation: &StagedRelation<'_
         ("view_definition", empty),
         ("view_check_option", zero),
         ("view_is_updatable", zero),
-        ("parser_name", Null),
+        ("parser_name", parser.map_or(Null, |parser| Bytes(&parser.name))),
         ("partition_status", zero),
         ("partition_schema_version", zero),
         ("pk_comment", empty),
         ("row_store_type", Bytes(b"encoding_row_store")),
         ("store_format", Bytes(b"DYNAMIC")),
         ("progressive_merge_round", one),
-        ("table_mode", zero),
+        ("table_mode", Integer(i64::from(relation.definition.table_mode()))),
         ("tablespace_id", absent),
         ("sub_part_template_flags", zero),
         ("dop", one),
@@ -175,9 +174,9 @@ pub(crate) fn create(statement: &mut Statement<'_>, relation: &StagedRelation<'_
         ("name_generated_type", zero),
         ("lob_inrow_threshold", Integer(4096)),
         ("auto_increment_cache_size", zero),
-        ("index_params", empty),
+        ("index_params", Bytes(&index_parameters)),
         ("micro_index_clustered", zero),
-        ("parser_properties", empty),
+        ("parser_properties", parser.map_or(empty, |parser| Bytes(&parser.properties))),
         ("semistruct_encoding_type", zero),
     ];
     tables.insert(statement, &table_fields)?;
@@ -185,8 +184,8 @@ pub(crate) fn create(statement: &mut Statement<'_>, relation: &StagedRelation<'_
     table_history.insert(statement, &table_fields)?;
 
     let mut previous = zero;
-    for (slot, column) in relation.definition.columns.iter().enumerate() {
-        let (data_type, collation) = catalog_type(column.data_type)?;
+    for column in &relation.definition.columns {
+        let data_type = catalog_type(column.data_type)?;
         let length = match column.data_type {
             ColumnKind::Signed(_) | ColumnKind::Unsigned64 | ColumnKind::Timestamp | ColumnKind::MysqlDateTime => 0,
             ColumnKind::Varbinary | ColumnKind::Utf8mb4 | ColumnKind::Utf8mb4Char => i64::from(column.size),
@@ -200,7 +199,7 @@ pub(crate) fn create(statement: &mut Statement<'_>, relation: &StagedRelation<'_
             ("column_id", id),
             ("column_name", Bytes(&column.name)),
             ("rowkey_position", Integer(rowkey_position)),
-            ("index_position", Integer(i64::from(is_index && slot == 0))),
+            ("index_position", Integer(if rowkey_position <= index_columns { rowkey_position } else { 0 })),
             ("partition_key_position", zero),
             ("data_type", Integer(data_type)),
             ("data_length", Integer(length)),
@@ -209,7 +208,7 @@ pub(crate) fn create(statement: &mut Statement<'_>, relation: &StagedRelation<'_
             ("zero_fill", zero),
             ("nullable", Integer(i64::from(column.nullable))),
             ("autoincrement", Integer(i64::from(column.storage.autoincrement))),
-            ("is_hidden", zero),
+            ("is_hidden", Integer(i64::from(column.storage.hidden))),
             ("on_update_current_timestamp", zero),
             ("orig_default_value_v2", if column.storage.has_original_default {
                 Bytes(&column.storage.original_default)
@@ -219,10 +218,10 @@ pub(crate) fn create(statement: &mut Statement<'_>, relation: &StagedRelation<'_
             } else { Null }),
             ("cur_default_value", Null),
             ("order_in_rowkey", zero),
-            ("collation_type", Integer(collation)),
+            ("collation_type", Integer(column.storage.collation_id)),
             ("comment", empty),
             ("schema_version", revision),
-            ("column_flags", zero),
+            ("column_flags", Integer(column.storage.flags as i64)),
             ("extended_type_info", Null),
             ("prev_column_id", previous),
             ("srs_id", Integer(-32)),

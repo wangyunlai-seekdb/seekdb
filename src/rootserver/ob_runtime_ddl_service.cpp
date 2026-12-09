@@ -497,13 +497,13 @@ static int build_native_tablet_schema(const sql::binding::NativeCreateTable &req
   schema.set_define_user_id(request.user_id);
   schema.set_name_case_mode(static_cast<ObNameCaseMode>(request.case_mode));
   schema.set_table_type(index ? USER_INDEX : USER_TABLE);
-  schema.set_table_organization_mode(TOM_INDEX_ORGANIZED);
-  schema.set_rowkey_column_num(index ? 2 : 1);
+  schema.set_table_mode(request.table_mode);
+  schema.set_rowkey_column_num(request.rowkey_columns);
   if (index) {
     schema.set_data_table_id(request.index_base_id);
-    schema.set_index_type(INDEX_TYPE_NORMAL_LOCAL);
+    schema.set_index_type(static_cast<ObIndexType>(request.index_type));
     schema.set_index_status(INDEX_STATUS_AVAILABLE);
-    schema.set_index_column_num(1);
+    schema.set_index_column_num(request.index_columns);
   }
   schema.set_charset_type(CHARSET_UTF8MB4);
   schema.set_collation_type(CS_TYPE_UTF8MB4_GENERAL_CI);
@@ -522,16 +522,19 @@ static int build_native_tablet_schema(const sql::binding::NativeCreateTable &req
     ObObjMeta type;
     column.set_table_id(object_id);
     column.set_schema_version(version);
-    column.set_column_id(index ? definition.id : OB_APP_MIN_COLUMN_ID + i);
-    column.set_rowkey_position(index ? i + 1 : (definition.key ? 1 : 0));
-    column.set_index_position(index && i == 0 ? 1 : 0);
+    column.set_column_id(definition.id);
+    column.set_rowkey_position(definition.rowkey_position);
+    column.set_index_position(definition.index_position);
     column.set_order_in_rowkey(ASC);
     column.set_nullable(definition.nullable);
+    column.set_is_hidden(definition.hidden);
+    column.set_column_flags(definition.flags);
     column.set_data_length(static_cast<int32_t>(definition.size));
     if (OB_FAIL(sql::binding::native_storage_meta(definition.kind, type))) {
     } else if (OB_FAIL(column.set_column_name(ObString(definition.name.size(),
         reinterpret_cast<const char *>(definition.name.data()))))) {
     } else {
+      type.set_collation_type(static_cast<ObCollationType>(definition.collation_id));
       column.set_meta_type(type);
       if (definition.kind == sql::binding::NativeColumnType::Timestamp
           || definition.kind == sql::binding::NativeColumnType::MysqlDateTime) {

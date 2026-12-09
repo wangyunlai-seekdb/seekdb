@@ -37,6 +37,10 @@ impl AuxiliaryKind {
 }
 
 pub const HIDDEN_PRIMARY_KEY: u64 = 1;
+pub const HIDDEN_PRIMARY_KEY_NAME: &[u8] = b"__pk_increment";
+pub const ROWKEY_DOCUMENT_NAME: &[u8] = b"fts_rowkey_doc";
+pub const DOCUMENT_ROWKEY_NAME: &[u8] = b"fts_doc_rowkey";
+pub const DOCUMENT_ID_NAME: &[u8] = b"__doc_id";
 pub const DOCUMENT_ID_FLAG: u64 = 1 << 22;
 pub const WORD_SEGMENT_FLAG: u64 = 1 << 25;
 pub const WORD_SEGMENT_PREFIX: &[u8] = b"__word_segment_";
@@ -45,6 +49,40 @@ pub const DOC_LENGTH_PREFIX: &[u8] = b"__doc_length_";
 
 pub fn document_word_name(index_name: &[u8]) -> Vec<u8> {
     [index_name, b"_fts_doc_word"].concat()
+}
+
+#[derive(Clone)]
+pub struct ParserSettings {
+    pub name: Vec<u8>,
+    pub properties: Vec<u8>,
+}
+
+// This payload belongs to the inverted relation, so dropping that relation also
+// drops the source binding. The parser retains its own catalog fields.
+const SOURCE_COLUMNS_V1: &[u8] = b"fts:1:";
+
+pub fn encode_source_columns(columns: &[u64]) -> Vec<u8> {
+    let mut encoded = SOURCE_COLUMNS_V1.to_vec();
+    for (position, id) in columns.iter().enumerate() {
+        if position != 0 {
+            encoded.push(b',');
+        }
+        encoded.extend_from_slice(id.to_string().as_bytes());
+    }
+    encoded
+}
+
+pub fn decode_source_columns(encoded: &[u8]) -> Option<Vec<u64>> {
+    let columns = std::str::from_utf8(encoded.strip_prefix(SOURCE_COLUMNS_V1)?).ok()?;
+    let mut output = Vec::new();
+    for name in columns.split(',') {
+        let id = name.parse::<u64>().ok()?;
+        if id == 0 || output.contains(&id) {
+            return None;
+        }
+        output.push(id);
+    }
+    Some(output)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
