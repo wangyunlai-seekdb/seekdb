@@ -88,6 +88,7 @@ fn point_key(value: &Value) -> Result<IndexKey<'_>, ExecutionError> {
     match value {
         Value::Signed(key) => Ok(IndexKey::Signed(*key)),
         Value::Unsigned(key) => Ok(IndexKey::Unsigned(*key)),
+        Value::Binary(key) | Value::Text(key, _) => Ok(IndexKey::Bytes(key)),
         _ => Err(INVALID_PHYSICAL_ROW),
     }
 }
