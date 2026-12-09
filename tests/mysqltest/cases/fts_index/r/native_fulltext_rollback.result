@@ -17,7 +17,7 @@ id	body
 BEGIN;
 INSERT INTO fts_tx VALUES (77, 'prior statement', 'search title');
 INSERT INTO fts_tx VALUES (99, 'failed statement', 'search title'), (42, 'duplicate row', 'search title');
-ERROR 23000: Duplicate entry '42' for key 'fts_tx.PRIMARY'
+ERROR 23000: Duplicated primary key
 SELECT id,body FROM fts_tx WHERE MATCH(body) AGAINST('failed');
 id	body
 COMMIT;

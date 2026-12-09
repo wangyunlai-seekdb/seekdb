@@ -1,6 +1,8 @@
 # description: Exercise full-text index changes within SQL statement and transaction savepoints.
 
+--disable_warnings
 DROP TABLE IF EXISTS fts_tx;
+--enable_warnings
 CREATE TABLE fts_tx(id INT PRIMARY KEY, body VARCHAR(100), title VARCHAR(100),
   FULLTEXT INDEX f_body(body), FULLTEXT INDEX f_title(title));
 INSERT INTO fts_tx VALUES (42, 'database database engine', 'search title');

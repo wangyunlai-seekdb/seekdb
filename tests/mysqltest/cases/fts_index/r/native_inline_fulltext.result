@@ -1,9 +1,9 @@
 CREATE TABLE native_fts_ddl (
-  id INT PRIMARY KEY,
-  title VARCHAR(80),
-  body VARCHAR(200),
-  FULLTEXT INDEX title_words(title) WITH PARSER ngram PARSER_PROPERTIES=(ngram_token_size=3),
-  FULLTEXT INDEX body_words(body)
+id INT PRIMARY KEY,
+title VARCHAR(80),
+body VARCHAR(200),
+FULLTEXT INDEX title_words(title) WITH PARSER ngram PARSER_PROPERTIES=(ngram_token_size=3),
+FULLTEXT INDEX body_words(body)
 );
 INSERT INTO native_fts_ddl VALUES (42, 'Graph', 'database engine');
 SELECT id, body FROM native_fts_ddl WHERE MATCH(body) AGAINST('database') ORDER BY id;

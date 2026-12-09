@@ -9,6 +9,7 @@ sql-engine:
     catalog-metadata
     dev/fulltext
     executor
+    fulltext-analysis
     parser
     physical-plan
     planner
