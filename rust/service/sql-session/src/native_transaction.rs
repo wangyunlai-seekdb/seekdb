@@ -368,7 +368,7 @@ impl Statement<'_, '_> {
 
     pub(crate) fn mutate(
         &mut self, storage: &StorageTable, operation: NativeMutation,
-        before: &[Value], after: &[Value], updated_columns: &[u64],
+        before: &[Value], after: &[Value], updated_columns: &[u64], control: scalar::ExecControl<'_>,
     ) -> Result<(), ExecutionError> {
         if after.iter().zip(&storage.layout.columns).any(|(value, column)| value.is_null() && !column.nullable_for_write) {
             return Err(ExecutionError::Engine(-4235));
@@ -405,7 +405,7 @@ impl Statement<'_, '_> {
             }
         }
         if let Some(fulltext) = &storage.fulltext {
-            fulltext.mutate(&mut self.inner, storage.tablet_id, before, after)?;
+            fulltext.mutate(&mut self.inner, storage.tablet_id, before, after, control)?;
         }
         Ok(())
     }

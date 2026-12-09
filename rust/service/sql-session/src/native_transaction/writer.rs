@@ -22,6 +22,7 @@ use crate::native_bridge::ffi::NativeMutation;
 
 pub(crate) struct WriteStatement<'a, 'txn, 'session> {
     pub(crate) statement: &'a mut Statement<'txn, 'session>,
+    pub(crate) control: scalar::ExecControl<'a>,
     pub(crate) generate_ids: bool,
     pub(crate) first_insert_id: u64,
 }
@@ -61,15 +62,16 @@ impl StatementWriter for WriteStatement<'_, '_, '_> {
             }
             let mut row = row.to_vec();
             row[0] = Value::Unsigned(super::fulltext::next_sequence(&mut self.statement.inner, storage.tablet_id)?);
-            return self.statement.mutate(storage, NativeMutation::Insert, &[], &row, &[]);
+            self.control.check()?;
+            return self.statement.mutate(storage, NativeMutation::Insert, &[], &row, &[], self.control);
         }
         if !self.generate_ids || !key.autoincrement {
-            return self.statement.mutate(storage, NativeMutation::Insert, &[], row, &[]);
+            return self.statement.mutate(storage, NativeMutation::Insert, &[], row, &[], self.control);
         }
         let explicit = match row[0] {
             Value::Null | Value::Signed(0) => None,
             Value::Signed(value) if value > 0 => Some(value as u64),
-            _ => return self.statement.mutate(storage, NativeMutation::Insert, &[], row, &[]),
+            _ => return self.statement.mutate(storage, NativeMutation::Insert, &[], row, &[], self.control),
         };
         let width = key.data_type.signed_width().ok_or(ExecutionError::InvalidHandle)?;
         let deadline = table_access::point_adapter::statement(&mut self.statement.inner).deadline_micros();
@@ -77,11 +79,11 @@ impl StatementWriter for WriteStatement<'_, '_, '_> {
             storage.id, key.id, explicit, width.unsigned_max() >> 1, deadline,
         ).map_err(|error| ExecutionError::Engine(error.code()))?;
         if explicit.is_some() {
-            return self.statement.mutate(storage, NativeMutation::Insert, &[], row, &[]);
+            return self.statement.mutate(storage, NativeMutation::Insert, &[], row, &[], self.control);
         }
         let mut row = row.to_vec();
         row[0] = Value::Signed(value as i64);
-        self.statement.mutate(storage, NativeMutation::Insert, &[], &row, &[])?;
+        self.statement.mutate(storage, NativeMutation::Insert, &[], &row, &[], self.control)?;
         if self.first_insert_id == 0 {
             self.first_insert_id = value;
         }
@@ -90,7 +92,7 @@ impl StatementWriter for WriteStatement<'_, '_, '_> {
 
     fn delete(&mut self, storage: &StorageTable, row: &[Value]) -> Result<(), ExecutionError> {
         self.statement
-            .mutate(storage, NativeMutation::Delete, row, &[], &[])
+            .mutate(storage, NativeMutation::Delete, row, &[], &[], self.control)
     }
 
     fn update(
@@ -101,6 +103,6 @@ impl StatementWriter for WriteStatement<'_, '_, '_> {
         columns: &[u64],
     ) -> Result<(), ExecutionError> {
         self.statement
-            .mutate(storage, NativeMutation::Update, before, after, columns)
+            .mutate(storage, NativeMutation::Update, before, after, columns, self.control)
     }
 }

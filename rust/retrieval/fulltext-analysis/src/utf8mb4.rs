@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::{HashMap, TryReserveError};
+use std::convert::Infallible;
 use std::hash::{BuildHasher, Hasher};
 use std::ops::Range;
 
@@ -25,12 +26,13 @@ use crate::{
 };
 
 #[derive(Debug, Eq, PartialEq)]
-pub enum NativeTextError {
+pub enum NativeTextError<Interruption = Infallible> {
     Allocation,
     InvalidToken,
+    Interrupted(Interruption),
 }
 
-impl From<TryReserveError> for NativeTextError {
+impl<Interruption> From<TryReserveError> for NativeTextError<Interruption> {
     fn from(_: TryReserveError) -> Self {
         Self::Allocation
     }
@@ -43,10 +45,21 @@ impl AnalyzerConfig {
         input: &[u8],
         collation: TextCollation,
     ) -> Result<TermBatch, AnalysisError<NativeTextError>> {
+        self.analyze_utf8mb4_with_check(input, collation, || Ok(()))
+    }
+
+    /// The caller can interrupt character decoding and token normalization between batches.
+    pub fn analyze_utf8mb4_with_check<Interruption>(
+        self,
+        input: &[u8],
+        collation: TextCollation,
+        check: impl FnMut() -> Result<(), Interruption>,
+    ) -> Result<TermBatch, AnalysisError<NativeTextError<Interruption>>> {
         self.analyze(
             input,
             &mut Utf8mb4 {
                 collation,
+                check,
                 by_hash: HashMap::new(),
                 representatives: Vec::new(),
             },
@@ -54,8 +67,9 @@ impl AnalyzerConfig {
     }
 }
 
-struct Utf8mb4 {
+struct Utf8mb4<Check> {
     collation: TextCollation,
+    check: Check,
     by_hash: HashMap<u64, usize>,
     representatives: Vec<Representative>,
 }
@@ -65,8 +79,11 @@ struct Representative {
     collision: Option<usize>,
 }
 
-impl Utf8mb4 {
-    fn equality_key(&mut self, bytes: &[u8]) -> Result<usize, NativeTextError> {
+impl<Check> Utf8mb4<Check> {
+    fn equality_key<Interruption>(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<usize, NativeTextError<Interruption>> {
         let mut hasher = self.by_hash.hasher().build_hasher();
         hash_utf8mb4(self.collation, bytes, &mut hasher);
         let hash = hasher.finish();
@@ -95,10 +112,14 @@ impl Utf8mb4 {
     }
 }
 
-impl TextSemantics for Utf8mb4 {
-    type Error = NativeTextError;
+impl<Check, Interruption> TextSemantics for Utf8mb4<Check>
+where
+    Check: FnMut() -> Result<(), Interruption>,
+{
+    type Error = NativeTextError<Interruption>;
 
     fn characters(&mut self, text: &[u8], limit: usize) -> Result<Vec<Character>, Self::Error> {
+        (self.check)().map_err(NativeTextError::Interrupted)?;
         let mut characters = Vec::new();
         characters.try_reserve(text.len().min(limit))?;
         let mut start = 0;
@@ -160,6 +181,7 @@ impl TextSemantics for Utf8mb4 {
         spans: &[Range<usize>],
         stop_words: &[&[u8]],
     ) -> Result<NormalizedBatch, Self::Error> {
+        (self.check)().map_err(NativeTextError::Interrupted)?;
         let capacity = spans
             .iter()
             .try_fold(0usize, |total, span| total.checked_add(span.len()))
@@ -226,6 +248,30 @@ mod tests {
     use super::*;
     use crate::{Parser, Term};
     use TextCollation::{Utf8mb4Bin, Utf8mb4GeneralCi, Utf8mb4UnicodeCi};
+
+    #[test]
+    fn interrupt_tokenization_between_batches() {
+        let document = "database engine ".repeat(1024);
+        let config = AnalyzerConfig::parse(Parser::Space, b"").unwrap();
+        let mut batches = 0;
+        let result = config.analyze_utf8mb4_with_check(
+            document.as_bytes(),
+            TextCollation::Utf8mb4GeneralCi,
+            || {
+                batches += 1;
+                if batches < 3 {
+                    Ok(())
+                } else {
+                    Err("cancelled")
+                }
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(AnalysisError::TextSemantics(NativeTextError::Interrupted("cancelled")))
+        ));
+        assert_eq!(batches, 3);
+    }
 
     fn analyze(parser: Parser, collation: TextCollation, text: &str, props: &[u8]) -> TermBatch {
         AnalyzerConfig::parse(parser, props)

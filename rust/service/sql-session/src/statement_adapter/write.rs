@@ -92,6 +92,7 @@ pub(crate) fn execute(
     let storage = statement.prepare_storage(&plan.table, access(&plan.kind))?;
     let mut writer = crate::native_transaction::writer::WriteStatement {
         statement,
+        control: control.execution(),
         generate_ids: matches!(plan.kind, WriteKind::Insert),
         first_insert_id: 0,
     };

@@ -17,8 +17,9 @@
 use std::{cmp::Ordering, sync::Arc};
 
 use catalog_metadata::fulltext::{Definition, DocumentId, PostingColumns};
-use fulltext_analysis::AnalyzerConfig;
+use fulltext_analysis::{AnalysisError, AnalyzerConfig, NativeTextError};
 use row_data::{Row, Value, ValueRef};
+use scalar::ExecControl;
 use sql_types::{collation, CollationCoercibility, TextCollation, TextType};
 use table_scan::{IndexKey, KeyPart, KeyRange, Scan};
 use transactions::SavepointStatement;
@@ -153,7 +154,9 @@ impl Writes {
         tablet: u64,
         before: &[Value],
         after: &[Value],
+        control: ExecControl<'_>,
     ) -> Result<(), ExecutionError> {
+        control.check()?;
         let old_key = before.first();
         let new_key = after.first();
         if old_key.is_some()
@@ -170,6 +173,7 @@ impl Writes {
             (None, Value::Unsigned(_)) => key.clone(),
             (Some(maps), _) if old_key.is_none() => {
                 let id = super::document::allocate(statement, tablet)?;
+                control.check()?;
                 let document = Value::Binary(Arc::from(id));
                 maps.to_doc.change(
                     statement,
@@ -205,7 +209,7 @@ impl Writes {
             let old = before.get(index.source);
             let new = after.get(index.source);
             if old != new {
-                index.update(statement, &document, old.is_some(), new)?;
+                index.update(statement, &document, old.is_some(), new, control)?;
             }
         }
         if let (None, Some(maps)) = (new_key, &self.maps) {
@@ -233,6 +237,7 @@ impl Index {
         &self,
         statement: &mut SavepointStatement<'_>,
         document: &Value,
+        control: ExecControl<'_>,
     ) -> Result<Vec<TermRow>, ExecutionError> {
         let doc = match document {
             Value::Unsigned(key) => IndexKey::Unsigned(*key),
@@ -253,6 +258,7 @@ impl Index {
         )?;
         let mut terms = Vec::new();
         loop {
+            control.check()?;
             let mut found = false;
             check_code(cursor.pin_mut().advance(&mut found))?;
             if !found {
@@ -276,7 +282,12 @@ impl Index {
         }
     }
 
-    fn new_terms(&self, field: Option<&Value>) -> Result<Vec<TermRow>, ExecutionError> {
+    fn new_terms(
+        &self,
+        field: Option<&Value>,
+        control: ExecControl<'_>,
+    ) -> Result<Vec<TermRow>, ExecutionError> {
+        control.check()?;
         let bytes = match field {
             None | Some(Value::Null) => return Ok(Vec::new()),
             Some(Value::Text(bytes, _)) => bytes,
@@ -284,8 +295,12 @@ impl Index {
         };
         let batch = self
             .config
-            .analyze_utf8mb4(bytes, self.collation)
-            .map_err(analysis_error)?;
+            .analyze_utf8mb4_with_check(bytes, self.collation, || control.check())
+            .map_err(|error| match error {
+                AnalysisError::TextSemantics(NativeTextError::Interrupted(reason)) => reason.into(),
+                error => analysis_error(error),
+            })?;
+        control.check()?;
         let mut terms: Vec<_> = batch
             .terms
             .into_iter()
@@ -305,14 +320,15 @@ impl Index {
         document: &Value,
         existed: bool,
         new: Option<&Value>,
+        control: ExecControl<'_>,
     ) -> Result<(), ExecutionError> {
         let old = if existed {
-            self.old_terms(statement, document)?
+            self.old_terms(statement, document, control)?
         } else {
             Vec::new()
         };
-        let new = self.new_terms(new)?;
-        term_changes(self.collation, &old, &new, |before, after| {
+        let new = self.new_terms(new, control)?;
+        term_changes(self.collation, &old, &new, control, |before, after| {
             self.update_relation(statement, &self.inverted, true, document, before, after)?;
             self.update_relation(statement, &self.doc_word, false, document, before, after)
         })
@@ -380,15 +396,17 @@ fn fields<'a>(document: &'a Value, values: &'a [Value; 3], inverted: bool) -> [&
     }
 }
 
-fn term_changes<E>(
+fn term_changes(
     collation: TextCollation,
     old: &[TermRow],
     new: &[TermRow],
-    mut apply: impl FnMut(Option<&TermRow>, Option<&TermRow>) -> Result<(), E>,
-) -> Result<(), E> {
+    control: ExecControl<'_>,
+    mut apply: impl FnMut(Option<&TermRow>, Option<&TermRow>) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
     let mut old = old.iter().peekable();
     let mut new = new.iter().peekable();
     loop {
+        control.check()?;
         let order = match (old.peek(), new.peek()) {
             (None, None) => return Ok(()),
             (Some(_), None) => Ordering::Less,
@@ -418,6 +436,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancellation_stops_posting_changes_between_terms() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let cancellation = AtomicBool::new(false);
+        let control =
+            ExecControl::new(Instant::now() + Duration::from_secs(60), false, Some(&cancellation));
+        let terms = [b"database".as_slice(), b"engine".as_slice()].map(|term| TermRow {
+            bytes: Arc::from(term),
+            frequency: 1,
+            length: 2,
+        });
+        let mut changes = Vec::new();
+        let result = term_changes(TextCollation::Utf8mb4GeneralCi, &[], &terms, control, |_, term| {
+            changes.push(Arc::clone(&term.unwrap().bytes));
+            cancellation.store(true, Ordering::Release);
+            Ok(())
+        });
+        assert_eq!(result, Err(scalar::ExecutionInterruption::Cancelled.into()));
+        assert_eq!(changes, [Arc::clone(&terms[0].bytes)]);
+    }
+
+    #[test]
     fn shorter_document_updates_every_surviving_posting() {
         let row = |term: &[u8], frequency, length| TermRow {
             bytes: Arc::from(term),
@@ -431,9 +472,10 @@ mod tests {
             TextCollation::Utf8mb4GeneralCi,
             &original,
             &updated,
+            ExecControl::default(),
             |before, after| {
                 changes.push((before.cloned(), after.cloned()));
-                Ok::<(), ()>(())
+                Ok(())
             },
         )
         .unwrap();
