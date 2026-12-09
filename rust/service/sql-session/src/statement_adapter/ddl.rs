@@ -493,7 +493,7 @@ fn storage_request(
             ColumnKind::Utf8mb4Char => NativeColumnType::Utf8mb4CharGeneralCi,
             ColumnKind::Timestamp => NativeColumnType::Timestamp,
             ColumnKind::MysqlDateTime => NativeColumnType::MysqlDateTime,
-            ColumnKind::Other => return Err(table_access::Error::InvalidArgument),
+            ColumnKind::Unsigned64 | ColumnKind::Other => return Err(table_access::Error::InvalidArgument),
         };
         Ok(NativeCreateColumn {
             id: column.storage.id, name: column.name.clone(), kind,

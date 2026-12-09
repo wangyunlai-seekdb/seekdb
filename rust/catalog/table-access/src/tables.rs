@@ -65,10 +65,7 @@ impl TableDefinition<'_> {
     }
 
     pub fn index_name(&self) -> Option<&[u8]> {
-        let suffix = self.name.strip_prefix(b"__idx_")?;
-        let separator = suffix.iter().position(|byte| !byte.is_ascii_digit())?;
-        let name = suffix[separator..].strip_prefix(b"_")?;
-        (!name.is_empty()).then_some(name)
+        index_name(self.name)
     }
 
     pub fn is_user_hidden(&self) -> bool {
@@ -89,6 +86,13 @@ impl TableDefinition<'_> {
         // Organization is bit 22 of the persisted mode. Zero is index-organized.
         self.table_mode & (1 << 22) == 0
     }
+}
+
+pub(crate) fn index_name(catalog_name: &[u8]) -> Option<&[u8]> {
+    let suffix = catalog_name.strip_prefix(b"__idx_")?;
+    let separator = suffix.iter().position(|byte| !byte.is_ascii_digit())?;
+    let name = suffix[separator..].strip_prefix(b"_")?;
+    (!name.is_empty()).then_some(name)
 }
 
 /// Count physical history rows, including obsolete definitions and tombstones.

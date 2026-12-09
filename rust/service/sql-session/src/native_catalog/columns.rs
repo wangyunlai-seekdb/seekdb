@@ -40,7 +40,7 @@ pub(crate) fn adapt(column: ColumnDefinition) -> NativeColumnDefinition {
         ColumnKind::Utf8mb4Char => NativeColumnType::Utf8mb4CharGeneralCi,
         ColumnKind::Timestamp => NativeColumnType::Timestamp,
         ColumnKind::MysqlDateTime => NativeColumnType::MysqlDateTime,
-        ColumnKind::Other => NativeColumnType::Other,
+        ColumnKind::Unsigned64 | ColumnKind::Other => NativeColumnType::Other,
     };
     let storage = column.storage;
     NativeColumnDefinition {

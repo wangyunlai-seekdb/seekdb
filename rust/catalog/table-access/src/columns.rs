@@ -15,7 +15,7 @@
 //! Read column history through the catalog transaction and select visible definitions.
 
 pub use catalog_metadata::column_history::{ColumnDefinition, ColumnStorage};
-use crate::{CatalogTable, Error, ProjectedRow};
+use crate::{CatalogTable, Error, ProjectedRow, ReadStatement};
 
 pub enum ColumnHistoryError {
     Storage(Error),
@@ -41,6 +41,21 @@ pub fn columns(
     table: u64,
     version: i64,
 ) -> core::result::Result<Vec<ColumnDefinition>, ColumnHistoryError> {
+    let history = crate::read_transaction(|statement| load_history(statement, table))
+        .map_err(ColumnHistoryError::Storage)?;
+    visible_columns(history, version)
+}
+
+pub(crate) fn columns_at(
+    statement: &ReadStatement<'_>,
+    table: u64,
+    version: i64,
+) -> core::result::Result<Vec<ColumnDefinition>, ColumnHistoryError> {
+    let history = load_history(statement, table).map_err(ColumnHistoryError::Storage)?;
+    visible_columns(history, version)
+}
+
+fn load_history(statement: &ReadStatement<'_>, table: u64) -> crate::Result<Vec<Revision>> {
     const FIELDS: &[&str] = &[
         "column_id",
         "schema_version",
@@ -63,31 +78,30 @@ pub fn columns(
         "cur_default_value",
         "cur_default_value_v2",
     ];
-    let history = crate::read_transaction(|statement| {
-        let table = i64::try_from(table)
-            .ok()
-            .filter(|id| *id != 0)
-            .ok_or(Error::InvalidArgument)?;
-        let mut history = Vec::new();
-        statement.scan_integer_prefix(CatalogTable::ColumnHistory, table, FIELDS, |row| {
-            let id = integer(&row, 0)?;
-            let version = integer(&row, 1)?;
-            let deleted = integer(&row, 2)? != 0;
-            let definition = if deleted {
-                None
-            } else {
-                Some(decode_definition(id, &row)?)
-            };
-            history.push(Revision {
-                id,
-                version,
-                definition,
-            });
-            Ok(())
-        })?;
-        Ok(history)
-    })
-    .map_err(ColumnHistoryError::Storage)?;
+    let table = i64::try_from(table)
+        .ok()
+        .filter(|id| *id != 0)
+        .ok_or(Error::InvalidArgument)?;
+    let mut history = Vec::new();
+    statement.scan_integer_prefix(CatalogTable::ColumnHistory, table, FIELDS, |row| {
+        let id = integer(&row, 0)?;
+        let version = integer(&row, 1)?;
+        let deleted = integer(&row, 2)? != 0;
+        let definition = if deleted {
+            None
+        } else {
+            Some(decode_definition(id, &row)?)
+        };
+        history.push(Revision { id, version, definition });
+        Ok(())
+    })?;
+    Ok(history)
+}
+
+fn visible_columns(
+    history: Vec<Revision>,
+    version: i64,
+) -> core::result::Result<Vec<ColumnDefinition>, ColumnHistoryError> {
     let latest = catalog_metadata::revision::latest_rows(version, history, |row| (row.id, row.version))
         .map_err(|_| ColumnHistoryError::InvalidRevision)?;
     if latest.is_empty() {
@@ -104,7 +118,8 @@ fn decode_definition(
     row: &ProjectedRow<'_>,
 ) -> crate::Result<ColumnDefinition> {
     let name = row.bytes(3)?.ok_or(Error::Unexpected)?.to_vec();
-    let data_type = catalog_metadata::column_history::column_kind(integer(row, 4)?, integer(row, 5)?);
+    let collation_id = integer(row, 5)?;
+    let data_type = catalog_metadata::column_history::column_kind(integer(row, 4)?, collation_id);
     let size = integer(row, 6)?.max(0) as u32;
     let key_position = integer(row, 7)?;
     let nullable = integer(row, 8)? != 0;
@@ -141,6 +156,9 @@ fn decode_definition(
         not_null_enabled: not_null && flags & NOT_NULL_ENABLED != 0,
         storage: ColumnStorage {
             id: id as u64,
+            collation_id,
+            flags: flags as u64,
+            hidden,
             precision,
             scale,
             descending,

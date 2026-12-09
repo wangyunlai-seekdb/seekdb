@@ -16,6 +16,7 @@
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ColumnKind {
     Signed(sql_types::IntegerWidth),
+    Unsigned64,
     Varbinary,
     Utf8mb4,
     Utf8mb4Char,
@@ -35,6 +36,7 @@ pub fn column_kind(column_type: i64, collation: i64) -> ColumnKind {
         return ColumnKind::Signed(width);
     }
     match (column_type, collation) {
+        (10, _) => ColumnKind::Unsigned64,
         (22, 63) => ColumnKind::Varbinary,
         (22, 45) => ColumnKind::Utf8mb4,
         (23, 45) => ColumnKind::Utf8mb4Char,
@@ -81,6 +83,9 @@ pub struct ColumnDefinition {
 #[derive(Clone)]
 pub struct ColumnStorage {
     pub id: u64,
+    pub collation_id: i64,
+    pub flags: u64,
+    pub hidden: bool,
     pub precision: i16,
     pub scale: i16,
     pub descending: bool,
@@ -116,6 +121,12 @@ impl ColumnDefinition {
             not_null_enabled: false,
             storage: ColumnStorage {
                 id: id as u64,
+                collation_id: match data_type {
+                    ColumnKind::Utf8mb4 | ColumnKind::Utf8mb4Char => 45,
+                    _ => 63,
+                },
+                flags: 0,
+                hidden: false,
                 precision: -1,
                 scale: -1,
                 descending: false,

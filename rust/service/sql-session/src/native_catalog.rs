@@ -383,17 +383,38 @@ impl Catalog<'_, EngineSnapshot> {
 
     pub(crate) fn fulltext_indexes(&mut self, table: &Table) -> Result<Vec<catalog_metadata::FulltextIndex>, CatalogError> {
         self.validate(table, Access::Select)?;
-        let mut indexes = Vec::new();
-        let code = crate::native_bridge::ffi::native_fulltext_indexes(
-            table.id(), table.version(), table.catalog_version(), &mut indexes,
-        );
-        if code != 0 {
-            return Err(CatalogError::Engine(code));
+        Ok(self.fulltext_definitions(table)?.into_iter().filter_map(|definition| {
+            let [column] = definition.columns.as_slice() else { return None };
+            // The current storage scan opens the hidden primary-key layout only.
+            if !definition.readable()
+                || definition.document_id != catalog_metadata::fulltext::DocumentId::HiddenPrimaryKey
+            {
+                return None;
+            }
+            Some(catalog_metadata::FulltextIndex {
+                id: definition.index.id,
+                version: definition.index.version,
+                name: definition.name,
+                column: *column,
+            })
+        }).collect())
+    }
+
+    /// The caller has already bound the base-table handle for its SQL operation.
+    pub(crate) fn fulltext_definitions(&self, table: &Table)
+        -> Result<Vec<catalog_metadata::fulltext::Definition>, CatalogError> {
+        if table.identity != self.session.identity {
+            return Err(CatalogError::WrongSession);
+        }
+        if table.stamp != self.stamp {
+            return Err(CatalogError::StaleCatalog);
         }
         self.ensure_current()?;
-        Ok(indexes.into_iter().map(|index| catalog_metadata::FulltextIndex {
-            id: index.id, version: index.version, name: index.name, column: index.column,
-        }).collect())
+        let indexes = table_access::read_transaction(|statement| {
+            table_access::fulltext::definitions(statement, table.id(), table.version(), self.stamp.version)
+        }).map_err(|error| CatalogError::Engine(error.code()))?;
+        self.ensure_current()?;
+        Ok(indexes)
     }
 
     pub(crate) fn ann_indexes(&mut self, table: &Table) -> Result<Vec<catalog_metadata::AnnIndex>, CatalogError> {

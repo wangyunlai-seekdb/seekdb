@@ -18,6 +18,7 @@ pub mod auto_increment;
 mod bridge;
 pub mod catalog;
 pub mod columns;
+pub mod fulltext;
 mod catalog_bootstrap;
 pub mod catalog_insert;
 mod catalog_publication;
