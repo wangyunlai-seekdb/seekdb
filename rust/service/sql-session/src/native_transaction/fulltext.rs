@@ -56,10 +56,13 @@ fn rank_source_error(error: ExecutionError) -> ranker::Error {
 }
 
 fn analyzer(definition: &Definition) -> Result<(AnalyzerConfig, TextCollation), ExecutionError> {
-    let parser = if definition.parser_name.is_empty() {
+    let name = definition.parser_name.as_slice();
+    let parser = if name.is_empty() {
         Parser::Space
     } else {
-        Parser::parse(&definition.parser_name).map_err(|_| INVALID_PHYSICAL_ROW)?
+        // The C++ catalog serializes the first parser version as e.g. `ngram.1`.
+        let name = name.strip_suffix(b".1").unwrap_or(name);
+        Parser::parse(name).map_err(|_| INVALID_PHYSICAL_ROW)?
     };
     let config = AnalyzerConfig::parse(parser, &definition.parser_properties)
         .map_err(|_| INVALID_PHYSICAL_ROW)?;
