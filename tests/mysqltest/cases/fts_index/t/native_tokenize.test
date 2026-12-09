@@ -12,3 +12,7 @@ SELECT TOKENIZE('database', '');
 SELECT TOKENIZE('database', 'space', '[{');
 --error ER_WRONG_ARGUMENTS
 SELECT TOKENIZE('database', 'ngram', '[{"additional_args":[{"ngram_token_size":11}]}]');
+--error ER_NOT_SUPPORTED_YET
+SELECT TOKENIZE('database', 'space', '[{"additional_args":[{"ngram_token_size":3}]}]');
+--error ER_WRONG_ARGUMENTS
+SELECT TOKENIZE('database', 'space', '[{"additional_args":[{"min_token_size":11}, {"max_token_size":10}]}]');

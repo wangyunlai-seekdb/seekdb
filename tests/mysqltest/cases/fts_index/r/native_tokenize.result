@@ -15,3 +15,7 @@ SELECT TOKENIZE('database', 'space', '[{');
 ERROR 22032: Invalid JSON text in argument.
 SELECT TOKENIZE('database', 'ngram', '[{"additional_args":[{"ngram_token_size":11}]}]');
 ERROR HY000: Incorrect arguments to the ngram_token_size must be in [1, 10]
+SELECT TOKENIZE('database', 'space', '[{"additional_args":[{"ngram_token_size":3}]}]');
+ERROR 0A000: space config not supported
+SELECT TOKENIZE('database', 'space', '[{"additional_args":[{"min_token_size":11}, {"max_token_size":10}]}]');
+ERROR HY000: Incorrect arguments to the max_token_size must be equal to or greater than min_token_size

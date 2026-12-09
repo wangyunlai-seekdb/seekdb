@@ -36,6 +36,7 @@ pub enum TokenizeError {
     Case,
     Stopwords,
     ParserArguments,
+    UnsupportedParserOptions(Parser),
     ParserConfig(ConfigError),
     Allocation,
     JsonConstruction,
@@ -73,8 +74,10 @@ pub(super) fn evaluate(
     };
     let parser = parser_for(parser_name)?;
     let options = Options::parse(config)?;
-    let analyzer =
-        AnalyzerConfig::parse(parser, &options.properties).map_err(TokenizeError::ParserConfig)?;
+    let analyzer = AnalyzerConfig::parse(parser, &options.properties).map_err(|error| match error {
+        ConfigError::UnsupportedOptions => TokenizeError::UnsupportedParserOptions(parser),
+        other => TokenizeError::ParserConfig(other),
+    })?;
     let words = analyzer
         .analyze_utf8mb4(text, collation)
         .map_err(|error| match error {

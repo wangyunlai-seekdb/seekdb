@@ -611,9 +611,15 @@ fn tokenize_error(error: scalar::TokenizeError) -> Reply {
         TokenizeError::Case => (-4007, "case indentifier not supported"),
         TokenizeError::Stopwords => (-4007, "stopwords not supported"),
         TokenizeError::ParserArguments => (-4002, "Incorrect arguments to format in additional_args form"),
+        TokenizeError::UnsupportedParserOptions(parser) => return Reply {
+            engine_error: -4007,
+            error_message: format!("{} config not supported", parser.name()).into_bytes(),
+            ..reply(Code::Engine)
+        },
         TokenizeError::ParserConfig(error) => (-4002, match error {
             TokenizeConfigError::MinTokenSize => "Incorrect arguments to the min_token_size must be in [1, 16]",
             TokenizeConfigError::MaxTokenSize => "Incorrect arguments to the max_token_size must be in [10, 84]",
+            TokenizeConfigError::TokenSizeRange => "Incorrect arguments to the max_token_size must be equal to or greater than min_token_size",
             TokenizeConfigError::NgramTokenSize => "Incorrect arguments to the ngram_token_size must be in [1, 10]",
             TokenizeConfigError::MinNgramSize => "Incorrect arguments to the min_ngram_size must be in [1, 16]",
             TokenizeConfigError::MaxNgramSize => "Incorrect arguments to the max_ngram_size must be in [1, 16]",
