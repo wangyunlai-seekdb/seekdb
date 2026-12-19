@@ -121,6 +121,14 @@ pub(crate) trait OperatorState<E> {
     }
 }
 
+/// Whether a caller may return to this subtree after EOF. This belongs to
+/// the activation, since the same plan can be a query root or a join input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanMode {
+    SinglePass,
+    Rescannable,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Dormant,
@@ -181,6 +189,7 @@ impl Counters<'_> {
 pub(crate) struct State<'execution, E> {
     operator: Option<Box<dyn OperatorState<E> + 'execution>>,
     phase: Phase,
+    mode: ScanMode,
     statistics: Counters<'execution>,
 }
 
@@ -189,8 +198,14 @@ impl<'execution, E: From<Error>> State<'execution, E> {
         Self {
             operator: Some(Box::new(operator)),
             phase: Phase::Dormant,
+            mode: ScanMode::Rescannable,
             statistics: Counters::default(),
         }
+    }
+
+    pub(crate) fn with_mode(mut self, mode: ScanMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     pub(crate) fn track(mut self, counters: Counters<'execution>) -> Self {
@@ -198,10 +213,9 @@ impl<'execution, E: From<Error>> State<'execution, E> {
         self
     }
 
-    pub(crate) fn next_batch(&mut self, output: &mut RowBatch, outer: OuterBindings<'_>) -> Result<(), E> {
-        output.clear();
-        let start = self.statistics.start();
-        self.statistics.record(|stats| stats.pulls += 1);
+    // Activation is lazy, including after a rebind. A skipped CASE branch
+    // neither opens its input nor increments the execution counters.
+    fn open(&mut self) -> Result<bool, E> {
         match self.phase {
             Phase::Dormant => {
                 self.phase = Phase::Running;
@@ -212,9 +226,19 @@ impl<'execution, E: From<Error>> State<'execution, E> {
                 self.statistics.record(|stats| stats.rescans += 1);
             }
             Phase::Running => (),
-            Phase::Exhausted => return Ok(()),
+            Phase::Exhausted => return Ok(false),
             Phase::Failed | Phase::Closed => return Err(Error::InvalidProgram.into()),
         }
+        Ok(true)
+    }
+
+    pub(crate) fn next_batch(&mut self, output: &mut RowBatch, outer: OuterBindings<'_>) -> Result<(), E> {
+        output.clear();
+        self.statistics.record(|stats| stats.pulls += 1);
+        if !self.open()? {
+            return Ok(());
+        }
+        let start = self.statistics.start();
         let demand = output.required_rows();
         let result = self.operator.as_mut().unwrap().next_batch(output, outer);
         self.statistics.finish(start);
@@ -230,6 +254,11 @@ impl<'execution, E: From<Error>> State<'execution, E> {
         if output.is_empty() {
             self.phase = Phase::Exhausted;
             self.statistics.record(|stats| stats.exhausted += 1);
+            // The caller owns all delivered rows. Retire the private tree
+            // without losing the sticky EOF expected by subsequent pulls.
+            if self.mode == ScanMode::SinglePass {
+                self.release();
+            }
         } else {
             self.statistics.record(|stats| {
                 stats.first_batch_time.get_or_insert(stats.inclusive_time);
@@ -238,6 +267,18 @@ impl<'execution, E: From<Error>> State<'execution, E> {
             });
         }
         Ok(())
+    }
+
+    /// The parent has finished this input, possibly before EOF. A repeatable
+    /// input releases only this round and waits for its next actual binding.
+    pub(crate) fn finish_round(&mut self) -> Result<(), E> {
+        match self.mode {
+            ScanMode::SinglePass => {
+                self.close();
+                Ok(())
+            }
+            ScanMode::Rescannable => self.rescan(),
+        }
     }
 
     pub(crate) fn rescan(&mut self) -> Result<(), E> {
@@ -249,6 +290,9 @@ impl<'execution, E: From<Error>> State<'execution, E> {
     }
 
     fn reset(&mut self, next: Phase) -> Result<(), E> {
+        if self.mode == ScanMode::SinglePass {
+            return Err(Error::InvalidProgram.into());
+        }
         match self.phase {
             Phase::Rebinding if next == Phase::Rebinding => return Ok(()),
             Phase::Dormant | Phase::Ready => return Ok(()),
@@ -278,7 +322,7 @@ impl<'execution, E: From<Error>> State<'execution, E> {
     fn fail(&mut self, error: E) -> Result<(), E> {
         self.statistics.record(|stats| stats.failures += 1);
         self.phase = Phase::Failed;
-        self.operator = None;
+        self.release();
         Err(error)
     }
 }
@@ -289,6 +333,12 @@ impl<E> State<'_, E> {
             self.statistics.record(|stats| stats.early_closes += 1);
         }
         self.phase = Phase::Closed;
+        self.release();
+    }
+
+    // Dropping the concrete operator also closes its children, cursors and
+    // reservations. Statistics and the terminal phase live in this wrapper.
+    fn release(&mut self) {
         if self.operator.is_some() {
             let start = self.statistics.start();
             self.operator = None;

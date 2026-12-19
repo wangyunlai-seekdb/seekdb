@@ -22,7 +22,7 @@ use crate::memory::{row_bytes, MemoryBudget};
 use crate::plan::{FilterOperator, LimitOperator, ProjectionOperator, TableScanOperator};
 use crate::plan::{IndexSearch, Operator, PhysicalPlan, PrimaryScan, ScanAccess};
 use crate::projection::Project;
-use crate::state::{Counters, OperatorState, OperatorStatistics, OuterBindings, RowBatch, State};
+use crate::state::{Counters, OperatorState, OperatorStatistics, OuterBindings, RowBatch, ScanMode, State};
 use crate::{
     BatchSource, Cursor, ExecContext, IndexReader, PartitionReader, ReadInterruption, Scan, ScanBounds,
     StatementReader,
@@ -215,7 +215,7 @@ fn run_query<R: StatementReader>(
             statistics: statistics.unwrap_or_default().iter().enumerate(),
             current: Counters::default(),
         };
-        let root = factory.build(plan.root(), plan.scan_slots.as_deref())?;
+        let root = factory.build(plan.root(), plan.scan_slots.as_deref(), ScanMode::SinglePass)?;
         consume(QueryBatches {
             layout: plan.output(),
             root,
@@ -256,6 +256,7 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
         &mut self,
         node: &'plan Operator<R::Table, R::Index>,
         slots: Option<&'plan [usize]>,
+        mode: ScanMode,
     ) -> Result<State<'a, R::Error>, R::Error> {
         let evaluation = self.evaluation;
         let control = self.control;
@@ -276,7 +277,7 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
         };
         let state = if let Operator::ScalarApply { outer, probes } = applied {
             statistics.record(|stats| stats.operator = "ScalarApply");
-            self.apply(outer, probes, projection, filters, slots)?
+            self.apply(outer, probes, projection, filters, slots, mode)?
         } else {
             match node {
                 Operator::OneRow => State::new(ValuesState {
@@ -295,7 +296,7 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
                     self.scan(table, access, slots)?
                 }
                 Operator::Projection(ProjectionOperator { input, expressions }) => {
-                    let input = self.build(input, slots)?;
+                    let input = self.build(input, slots, mode)?;
                     if let Some(width) = expressions.prefix_width() {
                         State::new(PrefixState { input, width })
                     } else {
@@ -310,7 +311,7 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
                 Operator::Filter(FilterOperator { input, predicates }) => State::new(FilterState {
                     counters: statistics,
                     pending: RowBatch::new(NonZeroUsize::MIN),
-                    input: self.build(input, slots)?,
+                    input: self.build(input, slots, mode)?,
                     predicates,
                     workspace: predicates.workspace(),
                     evaluation,
@@ -320,13 +321,13 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
                     reader: self.reader,
                 }),
                 Operator::Limit(LimitOperator { input, count, offset }) => State::new(LimitState {
-                    input: self.build(input, slots)?,
+                    input: self.build(input, slots, mode)?,
                     count: *count,
                     offset: *offset,
                     remaining: *count,
                     skip: *offset,
                 }),
-                Operator::BindOuter { input } => State::new(BindOuterState(self.build(input, slots)?)),
+                Operator::BindOuter { input } => State::new(BindOuterState(self.build(input, slots, mode)?)),
                 Operator::FunctionScan { function, ordinality } => State::new(FunctionScanState {
                     function,
                     ordinality: *ordinality,
@@ -336,13 +337,13 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
                 Operator::Append { children } => State::new(AppendState {
                     inputs: children
                         .iter()
-                        .map(|node| self.build(node, None))
+                        .map(|node| self.build(node, None, mode))
                         .collect::<Result<_, _>>()?,
                     current: 0,
                 }),
                 Operator::ScalarApply { .. } => unreachable!(),
                 Operator::ScalarSubquery { input, result_type } => State::new(ScalarSubqueryState {
-                    input: self.build(input, slots)?,
+                    input: self.build(input, slots, mode)?,
                     result_type,
                     delivered: false,
                 }),
@@ -351,7 +352,7 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
                     input_layout,
                     keys,
                 } => State::new(crate::operators::SortState::new(
-                    self.build(input, slots)?,
+                    self.build(input, slots, mode)?,
                     keys,
                     input_layout,
                     control,
@@ -362,7 +363,7 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
                     input_layout,
                     keys,
                 } => State::new(crate::groups::DistinctState::new(
-                    self.build(input, slots)?,
+                    self.build(input, slots, mode)?,
                     keys,
                     input_layout,
                     memory,
@@ -373,7 +374,7 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
                     keys,
                     expressions,
                 } => State::new(crate::groups::AggregateState::new(
-                    self.build(input, slots)?,
+                    self.build(input, slots, mode)?,
                     keys,
                     input_layout,
                     expressions,
@@ -387,7 +388,7 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
                     partition,
                     output,
                 } => State::new(crate::groups::RowNumberState::new(
-                    self.build(input, slots)?,
+                    self.build(input, slots, mode)?,
                     partition,
                     input_layout,
                     *output,
@@ -400,12 +401,12 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
                     probe,
                     condition,
                 } => {
-                    let left = self.build(outer, slots)?;
+                    let left = self.build(outer, slots, mode)?;
                     let right = if condition.lateral {
                         let crate::plan::Inner::Query(plan) = inner else {
                             return Err(R::invalid_row());
                         };
-                        self.build(plan.root(), plan.scan_slots.as_deref())?
+                        self.build(plan.root(), plan.scan_slots.as_deref(), ScanMode::Rescannable)?
                     } else {
                         let probe = self.join_scan(inner, *probe, condition)?;
                         probe.track(self.counters("InnerScan"))
@@ -423,7 +424,7 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
                     )
                 }
                 Operator::IndexNestedLoopJoin(join) => {
-                    let left = self.build(&join.outer, slots)?;
+                    let left = self.build(&join.outer, slots, mode)?;
                     let right = self.index_probe(join)?;
                     let right = right.track(self.counters("IndexProbe"));
                     State::new(
@@ -444,13 +445,13 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
                     predicates,
                     test,
                 } => {
-                    let child = self.build(outer, slots)?;
+                    let child = self.build(outer, slots, mode)?;
                     self.subquery_filter(child, inner, predicates, test)
                 }
             }
         };
         self.current = parent;
-        Ok(state.track(statistics))
+        Ok(state.with_mode(mode).track(statistics))
     }
 }
 fn function_rows(

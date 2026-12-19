@@ -23,7 +23,9 @@ struct ProbeState<'a, E> {
     input: Option<RefCell<State<'a, E>>>,
     membership: OnceCell<Option<inner::IntegerKeys<'a>>>,
     lookup: OnceCell<Option<inner::FirstRows<'a>>>,
-    constant: OnceCell<(ScalarValue, Reservation<'a>)>,
+    // Only independent results survive a rebind. Keep the payload once,
+    // with its charge, for exactly as long as this call site is reachable.
+    retained: OnceCell<Reservation<'a>>,
     value: OnceCell<Result<ScalarValue, E>>,
 }
 
@@ -49,19 +51,27 @@ impl<'a, 'p, R: StatementReader> StateFactory<'a, '_, 'p, R> {
         projection: Option<&'p Projection>,
         filters: Option<&'p ExpressionGroup>,
         slots: Option<&'p [usize]>,
+        mode: ScanMode,
     ) -> Result<State<'a, R::Error>, R::Error> {
-        let child = self.build(outer, slots)?;
+        let child = self.build(outer, slots, mode)?;
         let mut states = Vec::with_capacity(probes.len());
         for probe in probes {
             let input = match probe.kind {
                 ProbeKind::IntegerExists { .. } | ProbeKind::FirstInteger { .. } => None,
-                _ => Some(RefCell::new(self.build(&probe.input, None)?)),
+                _ => {
+                    let probe_mode = if probe.independent {
+                        ScanMode::SinglePass
+                    } else {
+                        ScanMode::Rescannable
+                    };
+                    Some(RefCell::new(self.build(&probe.input, None, probe_mode)?))
+                }
             };
             states.push(ProbeState {
                 input,
                 membership: OnceCell::new(),
                 lookup: OnceCell::new(),
-                constant: OnceCell::new(),
+                retained: OnceCell::new(),
                 value: OnceCell::new(),
             });
         }
@@ -125,19 +135,12 @@ impl<R: StatementReader> OperatorState<R::Error> for ScalarApplyState<'_, R> {
                 return Ok(());
             }
             for left in self.pending.rows() {
-                // Memoization is per row, except for explicitly independent probes.
-                for state in &mut self.states {
-                    state.value.take();
-                }
                 let get = |slot: usize| -> Result<&ScalarValue, Error> {
                     if let Some(value) = left.get(slot) {
                         return Ok(value);
                     }
                     let index = slot - left.len();
                     let state = self.states.get(index).ok_or(Error::MissingInput)?;
-                    if let Some((value, _)) = state.constant.get() {
-                        return Ok(value);
-                    }
                     let value = state.value.get_or_init(|| {
                         let parent = left
                             .get(probes[index].outer_skip..)
@@ -177,10 +180,13 @@ impl<R: StatementReader> OperatorState<R::Error> for ScalarApplyState<'_, R> {
                         }
                         let mut input = state.input.as_ref().ok_or_else(R::invalid_row)?.borrow_mut();
                         let value = evaluate_probe(&mut input, &probes[index].kind, parent, control, memory)?;
+                        // Results own their payloads. Even at ordinary EOF,
+                        // retire the consumed join/sort before another probe.
+                        input.finish_round()?;
                         if probes[index].independent {
                             let mut reservation = memory.reserve();
                             reservation.grow(size_of::<ScalarValue>() + value.retained_payload_bytes())?;
-                            state.constant.get_or_init(|| (value.clone(), reservation));
+                            state.retained.get_or_init(|| reservation);
                         }
                         Ok(value)
                     });
@@ -206,8 +212,10 @@ impl<R: StatementReader> OperatorState<R::Error> for ScalarApplyState<'_, R> {
                             .map(Some),
                     }
                 })();
-                if row.is_err() {
-                    for state in &mut self.states {
+                // The projection now owns its output. Release per-row results
+                // even when this is the last row or the filter rejected it.
+                for state in &mut self.states {
+                    if state.retained.get().is_none() {
                         if let Some(Err(error)) = state.value.take() {
                             return Err(error);
                         }
@@ -224,9 +232,6 @@ impl<R: StatementReader> OperatorState<R::Error> for ScalarApplyState<'_, R> {
     }
     fn rescan(&mut self) -> Result<(), R::Error> {
         self.pending.clear();
-        for state in &mut self.states {
-            state.value.take();
-        }
         self.child.rescan()
     }
 }
@@ -238,7 +243,6 @@ fn evaluate_probe<E: From<Error> + From<ReadInterruption> + From<crate::MemoryLi
     control: ExecContext<'_>,
     memory: &MemoryBudget,
 ) -> Result<ScalarValue, E> {
-    input.rescan()?;
     let mut batch = RowBatch::new(NonZeroUsize::MIN);
     let mut result = None;
     let mut elements = Vec::new();
@@ -246,7 +250,6 @@ fn evaluate_probe<E: From<Error> + From<ReadInterruption> + From<crate::MemoryLi
     loop {
         input.next_batch(&mut batch, Some(parent))?;
         if matches!(kind, ProbeKind::Exists) {
-            input.rescan()?;
             return Ok(ScalarValue::bigint((!batch.is_empty()).into()));
         }
         if batch.is_empty() {

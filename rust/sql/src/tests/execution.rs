@@ -218,3 +218,91 @@ fn limited_join_releases_materialized_rows_before_next_append_input() {
         [1, 2].map(|id| vec![ScalarValue::integer(id), ScalarValue::integer(1)])
     );
 }
+
+fn run_with_budget(
+    plan: &crate::CompiledQuery<(), ()>,
+    bytes: usize,
+) -> Result<Vec<Vec<ScalarValue>>, StorageError> {
+    let mut rows = Vec::new();
+    let control = ExecContext::default().with_memory_budget_bytes(bytes);
+    plan.execute_test(&[], &PointReader::default(), control, None, |mut batches| {
+        while let Some(batch) = batches.next_batch(NonZeroUsize::new(2).unwrap())? {
+            rows.extend(batch);
+        }
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+#[test]
+fn completed_append_input_releases_its_independent_scalar() {
+    let payload = "x".repeat(1024);
+    let arm = format!("SELECT length((SELECT '{payload}'::text)) FROM (SELECT 1 AS id) t");
+    let plan = postgres_select(format!("{arm} UNION ALL {arm}").as_bytes(), 0);
+
+    // Each arm retains a 1 KiB scalar, but only the length survives the projection.
+    assert_eq!(run_with_budget(&plan, 768), Err(StorageError::MemoryLimit));
+    assert_eq!(
+        run_with_budget(&plan, 1536).unwrap(),
+        vec![vec![ScalarValue::integer(1024)]; 2]
+    );
+}
+
+#[test]
+fn scalar_probe_releases_exhausted_join_before_another_case_branch() {
+    let plan = postgres_select(
+        b"SELECT CASE WHEN a.id = 2 THEN
+              (SELECT count(*) FROM (SELECT 1 AS x) b
+               CROSS JOIN (SELECT id FROM sample WHERE id BETWEEN 1 AND 60) d WHERE d.id > a.id)
+          ELSE
+              (SELECT count(*) FROM (SELECT 1 AS x) b
+               CROSS JOIN (SELECT id FROM sample WHERE id BETWEEN 1 AND 64) d WHERE d.id > a.id)
+          END FROM (SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3) a",
+        0,
+    );
+    // The two materializations cannot coexist. Row 3 must run the first probe again.
+    let slot = size_of::<ScalarValue>();
+    assert_eq!(run_with_budget(&plan, 48 * slot), Err(StorageError::MemoryLimit));
+    assert_eq!(
+        run_with_budget(&plan, 96 * slot).unwrap(),
+        [63, 58, 61].map(|n| vec![ScalarValue::bigint(n)])
+    );
+}
+
+#[test]
+fn materialized_join_keeps_computed_rows_narrow() {
+    let plan = postgres_select(
+        b"SELECT a.x, b.y FROM (SELECT 1 AS x) a
+          CROSS JOIN (SELECT id + 1 AS y FROM sample WHERE id BETWEEN 1 AND 64) b LIMIT 1",
+        0,
+    );
+    // The 64 projected values and the held outer row each need one slot.
+    let slot = size_of::<ScalarValue>();
+    assert_eq!(run_with_budget(&plan, 64 * slot), Err(StorageError::MemoryLimit));
+    assert_eq!(
+        run_with_budget(&plan, 65 * slot).unwrap(),
+        [vec![ScalarValue::integer(1), ScalarValue::integer(2)]]
+    );
+}
+
+#[test]
+fn lateral_releases_previous_binding_before_pulling_outer() {
+    let plan = postgres_select(
+        b"SELECT a.x, q.n FROM
+          (SELECT 1::bigint AS x UNION ALL
+           SELECT count(*) FROM (SELECT 1 AS z) b
+           CROSS JOIN (SELECT id FROM sample WHERE id BETWEEN 1 AND 64) d) a
+          CROSS JOIN LATERAL
+          (SELECT count(*) AS n FROM (SELECT 1 AS z) b
+           CROSS JOIN (SELECT id FROM sample WHERE id BETWEEN 1 AND 64) d
+           WHERE d.id > a.x) q",
+        0,
+    );
+    // The second outer arm needs the space held by the first right-hand scan.
+    let slot = size_of::<ScalarValue>();
+    assert_eq!(run_with_budget(&plan, 48 * slot), Err(StorageError::MemoryLimit));
+    assert_eq!(
+        run_with_budget(&plan, 96 * slot).unwrap(),
+        [(1, 63), (64, 0)].map(|(x, n)| vec![ScalarValue::bigint(x), ScalarValue::bigint(n)])
+    );
+}

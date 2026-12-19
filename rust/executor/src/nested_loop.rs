@@ -243,8 +243,6 @@ impl<E: From<Error> + From<MemoryLimit> + From<ReadInterruption>> OperatorState<
                     if row.len() != right.left_width {
                         return Err(Error::InvalidRow.into());
                     }
-                } else {
-                    self.inner.rebind()?;
                 }
                 let condition = self.predicate.condition;
                 let bindings = if condition.lateral && condition.parent_width != 0 {
@@ -294,6 +292,9 @@ impl<E: From<Error> + From<MemoryLimit> + From<ReadInterruption>> OperatorState<
                     Some(left.bindings.as_deref().unwrap_or(&left.row)),
                 )?;
                 if self.batch.is_empty() {
+                    // Release this binding before the next outer pull can
+                    // spend its budget. A reusable join input only rewinds.
+                    self.inner.rebind()?;
                     self.finish_outer(output)?;
                 } else {
                     for row in self.batch.rows_mut() {

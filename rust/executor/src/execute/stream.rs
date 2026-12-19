@@ -44,7 +44,7 @@ impl<E: From<Error>> OperatorState<E> for LimitState<'_, E> {
             if self.remaining == 0 {
                 // Release any retained sort tail, cursor or worker before
                 // another append arm starts spending the statement budget.
-                self.input.rescan()?;
+                self.input.finish_round()?;
             }
         }
         Ok(())
@@ -234,7 +234,7 @@ impl<E: From<Error>> OperatorState<E> for AppendState<'_, E> {
             if !output.is_empty() {
                 break;
             }
-            child.rescan()?;
+            child.finish_round()?;
             self.current += 1;
         }
         Ok(())
