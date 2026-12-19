@@ -27,11 +27,72 @@ use fulltext::{
 use sql_types::RowLayout;
 use values::{RowAccess, ScalarValue};
 use row_store::IndexEncoding;
+use std::cell::{Cell, OnceCell};
 use std::ops::RangeInclusive;
 
 pub(crate) enum BaseRead {
     Stored { table: Relation, reads: Vec<(usize, TabletRead)>, with_oid: Option<RowLayout> },
-    Virtual { layout: RowLayout, source: VirtualSource, oid: Oid },
+    Virtual { layout: RowLayout, source: VirtualSource, oid: Oid, replay: CatalogReplay },
+}
+
+impl VirtualSource {
+    // Opt in only views derived from the bound catalog snapshot. Sequences,
+    // activity, locks, settings and new providers read live data by default.
+    fn stable_metadata(self) -> bool {
+        use catalog::SystemView::*;
+        matches!(self, Self::System(
+            Tables | Views | Indexes | UserMappings | Roles | InfoSchemata
+            | InfoSequences | InfoTables | InfoViews | InfoColumns
+        ))
+    }
+}
+
+type VirtualRows = Vec<Vec<ScalarValue>>;
+
+/// A descriptor may replay a small catalog expansion on repeated scans.
+/// Single-pass scans move rows directly out of the cursor.
+#[derive(Default)]
+pub(crate) struct CatalogReplay {
+    seen: Cell<bool>,
+    rows: OnceCell<VirtualRows>,
+}
+
+impl CatalogReplay {
+    fn fits(rows: &VirtualRows) -> bool {
+        const MAX_BYTES: usize = 1024 * 1024;
+        let mut bytes = rows.capacity().saturating_mul(size_of::<Vec<ScalarValue>>());
+        for row in rows {
+            bytes = bytes.saturating_add(row.capacity().saturating_mul(size_of::<ScalarValue>()));
+            for value in row {
+                bytes = bytes.saturating_add(value.retained_payload_bytes());
+            }
+            if bytes > MAX_BYTES {
+                return false;
+            }
+        }
+        bytes <= MAX_BYTES
+    }
+
+    fn open<'a>(
+        &'a self,
+        layout: &'a RowLayout,
+        source: VirtualSource,
+        read: impl FnOnce() -> error::Result<VirtualRows>,
+    ) -> error::Result<QueryCursor<'a>> {
+        let repeated = source.stable_metadata() && self.seen.replace(true);
+        if repeated {
+            if let Some(rows) = self.rows.get() {
+                return Ok(QueryCursor::Catalog(layout, rows.iter()));
+            }
+        }
+        let rows = read()?;
+        if repeated && Self::fits(&rows) {
+            let saved = self.rows.get_or_init(|| rows);
+            Ok(QueryCursor::Catalog(layout, saved.iter()))
+        } else {
+            Ok(QueryCursor::Virtual { layout, rows: rows.into_iter() })
+        }
+    }
 }
 
 pub(crate) enum Probe {
@@ -68,6 +129,7 @@ impl Access<'_> {
                 layout: crate::system_view::layout(source.fields()),
                 source,
                 oid: version.version.oid,
+                replay: CatalogReplay::default(),
             });
         }
         let table = self.resolve(version)?;
@@ -137,6 +199,7 @@ pub(super) fn scan<'a>(
 pub(crate) enum QueryCursor<'a> {
     Stored(std::vec::IntoIter<LeafCursor<'a>>, Option<&'a RowLayout>),
     Virtual { layout: &'a RowLayout, rows: std::vec::IntoIter<Vec<ScalarValue>> },
+    Catalog(&'a RowLayout, std::slice::Iter<'a, Vec<ScalarValue>>),
 }
 
 /// A scan can expose the physical leaf identity without extending the
@@ -183,7 +246,7 @@ impl Cursor for QueryCursor<'_> {
     type Error = error::Error;
 
     fn advance(&mut self) -> error::Result<Option<impl RowAccess + '_>> {
-        match self {
+        let (layout, row) = match self {
             Self::Stored(cursors, with_oid) => {
                 while let Some(cursor) = cursors.as_mut_slice().first_mut() {
                     if let Some(row) = cursor.advance()? {
@@ -194,15 +257,15 @@ impl Cursor for QueryCursor<'_> {
                     }
                     cursors.next();
                 }
-                Ok(None)
+                return Ok(None);
             }
-            Self::Virtual { layout, rows } => rows
-                .next()
-                .map(|row| values::Row::new(layout, row)
-                    .map(|data| ScanRow { data, origin: None })
-                    .map_err(|_| sql_error::invalid_row()))
-                .transpose(),
-        }
+            Self::Catalog(layout, rows) => (*layout, rows.next().cloned()),
+            Self::Virtual { layout, rows } => (*layout, rows.next()),
+        };
+        row.map(|row| values::Row::new(layout, row)
+            .map(|data| ScanRow { data, origin: None })
+            .map_err(|_| sql_error::invalid_row()))
+            .transpose()
     }
 }
 
@@ -242,7 +305,10 @@ impl ScanReader for Access<'_> {
     }
 
     fn can_reuse_rows(storage: &BaseRead) -> bool {
-        matches!(storage, BaseRead::Stored { .. })
+        match storage {
+            BaseRead::Stored { .. } => true,
+            BaseRead::Virtual { source, .. } => source.stable_metadata(),
+        }
     }
 
     fn prepare_selected(
@@ -265,11 +331,8 @@ impl ScanReader for Access<'_> {
                     .collect::<error::Result<Vec<_>>>()?;
                 Ok(QueryCursor::Stored(cursors.into_iter(), with_oid.as_ref()))
             }
-            BaseRead::Virtual { layout, source, oid } if matches!(selection, ScanBounds::Full) => {
-                Ok(QueryCursor::Virtual {
-                    layout,
-                    rows: self.virtual_rows(*source, *oid)?.into_iter(),
-                })
+            BaseRead::Virtual { layout, source, oid, replay } if matches!(selection, ScanBounds::Full) => {
+                replay.open(layout, *source, || self.virtual_rows(*source, *oid))
             }
             _ => Err(sql_error::unsupported()),
         }
@@ -446,6 +509,30 @@ impl FulltextSource for NoIndex {
 mod tests {
     use super::*;
     use sql_types::ColumnDesc;
+
+    #[test]
+    fn repeated_metadata_reads_are_bounded_and_live_sources_never_replay() {
+        use catalog::SystemView;
+        let layout = RowLayout::new(vec![ColumnDesc::new(sql_types::Oid::INT8.sql_type(), false)]);
+        for (source, expected) in [
+            (VirtualSource::System(SystemView::InfoColumns), [1, 2, 2]),
+            (VirtualSource::System(SystemView::Sequences), [1, 2, 3]),
+            (VirtualSource::Sequence, [1, 2, 3]),
+        ] {
+            let replay = CatalogReplay::default();
+            for (index, value) in expected.into_iter().enumerate() {
+                let mut cursor = replay.open(&layout, source, || {
+                    Ok(vec![vec![ScalarValue::bigint(index as i64 + 1)]])
+                }).unwrap();
+                let row = cursor.advance().unwrap().unwrap().into_row_values(&layout).unwrap();
+                assert_eq!(row, [ScalarValue::bigint(value)]);
+                assert!(cursor.advance().unwrap().is_none());
+            }
+        }
+        let payload = ScalarValue::binary(vec![0; 1024 * 1024].into());
+        assert!(!CatalogReplay::fits(&vec![vec![payload]]));
+        assert!(!CatalogReplay::fits(&vec![Vec::with_capacity(50_000)]));
+    }
 
     #[test]
     fn owned_scan_rows_transfer_the_buffer_and_append_only_requested_tableoid() {
