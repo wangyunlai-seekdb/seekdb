@@ -324,7 +324,7 @@ impl<'a> Lookup<'a> {
 impl<S> Prepared<'_, S> {
     /// WHERE x = ANY(...) never accepts UNKNOWN. NULL keys can be discarded.
     /// Fall back to scanning on memory pressure without retaining a partial set.
-    pub(super) fn integer_keys<'a, R: StatementReader<Storage = S>>(
+    pub(super) fn integer_keys<'a, R: crate::ScanReader<Storage = S>>(
         &self,
         reader: &R,
         slot: scalar::InputSlot,
@@ -345,14 +345,18 @@ impl<S> Prepared<'_, S> {
             };
             if keys.len() == keys.capacity() {
                 let target = keys.len().saturating_mul(2).max(16);
-                if reservation
-                    .resize(target.saturating_mul(size_of::<i64>()))
-                    .is_err()
+                // Leave space for required operator state, as for the
+                // other optional lookups. On pressure use a regular scan.
+                let limit = control.memory_budget_bytes() / 4;
+                let bytes = target.saturating_mul(size_of::<i64>());
+                if bytes > limit
+                    || reservation.resize(bytes).is_err()
                     || keys.try_reserve_exact(target - keys.len()).is_err()
-                    || reservation
-                        .resize(keys.capacity().saturating_mul(size_of::<i64>()))
-                        .is_err()
                 {
+                    return Ok(None);
+                }
+                let allocated = keys.capacity().saturating_mul(size_of::<i64>());
+                if allocated > limit || reservation.resize(allocated).is_err() {
                     return Ok(None);
                 }
             }
@@ -366,7 +370,7 @@ impl<S> Prepared<'_, S> {
         }))
     }
 
-    pub(super) fn scan<'a, R: StatementReader<Storage = S>>(
+    pub(super) fn scan<'a, R: crate::ScanReader<Storage = S>>(
         &'a self,
         reader: &'a R,
     ) -> Result<impl Cursor<Error = R::Error> + 'a, R::Error> {
@@ -474,6 +478,23 @@ mod tests {
                 .unwrap()
             }))
         }
+    }
+
+    #[test]
+    fn optional_membership_leaves_room_for_required_values() {
+        let storage = Prepared::Table(Reader.prepare(&()).unwrap());
+        let bytes = 16 * size_of::<i64>();
+        let memory = MemoryBudget::new(bytes, None);
+        let control = ExecContext::default().with_memory_budget_bytes(bytes);
+        let keys = storage.integer_keys(&Reader, InputSlot(0), control, &memory).unwrap();
+        assert!(keys.is_none());
+        memory.reserve().grow(bytes).unwrap();
+
+        let memory = MemoryBudget::new(4 * bytes, None);
+        let control = ExecContext::default().with_memory_budget_bytes(4 * bytes);
+        let keys = storage.integer_keys(&Reader, InputSlot(0), control, &memory).unwrap().unwrap();
+        assert!(keys.contains(20));
+        assert!(!keys.contains(40));
     }
 
     #[test]

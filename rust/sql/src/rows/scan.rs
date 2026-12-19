@@ -147,6 +147,23 @@ struct ScanRow<'a> {
 }
 
 impl RowAccess for ScanRow<'_> {
+    fn into_row_values(self, layout: &RowLayout) -> Result<Vec<ScalarValue>, values::Error> {
+        // The decoder already owns the row. Avoid rebuilding its values
+        // and growing a narrow projection to the Vec minimum capacity.
+        if self.origin.is_none() {
+            return self.data.into_row_values(layout);
+        }
+        if self.column_count() != layout.len() {
+            return Err(values::Error::InvalidRow);
+        }
+        let slot = self.data.column_count();
+        let oid = self.value(slot, &layout.columns()[slot].sql_type)?.into_owned();
+        let mut row = self.data.into_values();
+        row.reserve_exact(1);
+        row.push(oid);
+        Ok(row)
+    }
+
     fn column_count(&self) -> usize {
         self.data.column_count() + usize::from(self.origin.is_some())
     }
@@ -422,5 +439,32 @@ impl FulltextSource for NoIndex {
     }
     fn rank_error(&self, _: RankError) -> error::Error {
         sql_error::unsupported()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sql_types::ColumnDesc;
+
+    #[test]
+    fn owned_scan_rows_transfer_the_buffer_and_append_only_requested_tableoid() {
+        let column = ColumnDesc::new(sql_types::Oid::INT4.sql_type(), false);
+        let layout = RowLayout::new(vec![column.clone()]);
+        let data = values::Row::new(&layout, vec![ScalarValue::integer(42)]).unwrap();
+        let buffer = data.values().as_ptr();
+        let row = ScanRow { data, origin: None }.into_row_values(&layout).unwrap();
+        assert_eq!(row.as_ptr(), buffer);
+        let extended = RowLayout::new(vec![
+            column,
+            ColumnDesc::new(sql_types::Oid::OID.sql_type(), false),
+        ]);
+        let row = ScanRow {
+            data: values::Row::new(&layout, row).unwrap(),
+            origin: Some((&extended, Oid(123))),
+        };
+        assert_eq!(row.into_row_values(&extended).unwrap(), [
+            ScalarValue::integer(42), ScalarValue::bigint(123),
+        ]);
     }
 }
