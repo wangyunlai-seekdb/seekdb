@@ -25,6 +25,15 @@ CROSS JOIN LATERAL (SELECT 1/(b.id-2) AS x FROM items b WHERE b.id>=a.id) q;
 INSERT INTO projected
 SELECT CAST(40000*a.id AS smallint), q.x FROM items a
 CROSS JOIN LATERAL (SELECT 1/(b.id-2) AS x FROM items b WHERE b.id>=a.id) q;
+--error 22003
+INSERT INTO projected
+SELECT CAST(40000*a.id AS smallint), q.x FROM items a
+CROSS JOIN LATERAL (SELECT 1/(b.id-2) AS x FROM items b WHERE b.id>=a.id) q
+UNION ALL SELECT 0::smallint, 0;
+--error 22003
+INSERT INTO projected
+SELECT CAST(40000*a.id AS smallint), q.x + (SELECT 1) FROM items a
+CROSS JOIN LATERAL (SELECT 1/(b.id-2) AS x FROM items b WHERE b.id>=a.id) q;
 SELECT count(*) AS copied FROM projected;
 INSERT INTO projected
 SELECT a.id, q.x FROM items a

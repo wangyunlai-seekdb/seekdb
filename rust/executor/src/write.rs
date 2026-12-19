@@ -170,6 +170,8 @@ impl<W: StatementWriter> WriteState<'_, W> {
                         return Err(Error::InvalidProgram.into());
                     };
                     let mut batch = crate::RowBatch::new(std::num::NonZeroUsize::new(64).unwrap());
+                    // Consume even a short batch immediately. Volatile source
+                    // expressions and defaults may interleave across batches.
                     while input.read_into(&mut batch)? {
                         for row in batch.rows() {
                             insert(assignments, row)?;

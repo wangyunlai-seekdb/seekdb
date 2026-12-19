@@ -22,9 +22,12 @@ mod tests;
 // Two diagnostic-producing stages must finish the first row before starting
 // the second. In particular a later input error must not hide an earlier
 // projection error, or emit warnings past that error.
-pub(super) fn needs_row_order<T, I>(mut node: &crate::plan::Operator<T, I>) -> bool {
+pub(super) fn needs_row_order<T, I>(node: &crate::plan::Operator<T, I>) -> bool {
+    check_stages(node, false)
+}
+
+fn check_stages<T, I>(mut node: &crate::plan::Operator<T, I>, mut earlier: bool) -> bool {
     use crate::plan::{Inner, Operator, Operator::*};
-    let mut earlier = false;
     loop {
         let mut input = node.unary_input();
         let may_report = match node {
@@ -43,6 +46,13 @@ pub(super) fn needs_row_order<T, I>(mut node: &crate::plan::Operator<T, I>) -> b
                         .iter()
                         .flatten()
                         .any(|expr| !matches!(expr.kind(), PhysicalExprKind::Constant(_)))
+            }
+            // Append pulls its arms directly. ScalarApply evaluates its
+            // fused projection and filters together, after pulling outer.
+            Append { children } => return children.iter().any(|child| check_stages(child, earlier)),
+            ScalarApply { outer, .. } => {
+                input = Some(outer);
+                false
             }
             IndexNestedLoopJoin(join) => return needs_row_order(&join.outer),
             NestedLoop {

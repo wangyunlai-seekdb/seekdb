@@ -17,3 +17,13 @@ INSERT INTO dst(id) SELECT 20;
 ROLLBACK;
 SELECT count(*) FROM dst;
 DROP TABLE src,dst;
+
+CREATE SEQUENCE write_tick;
+CREATE TABLE generated_values(id bigint PRIMARY KEY, n bigint DEFAULT nextval('write_tick'));
+INSERT INTO generated_values(id)
+SELECT nextval('write_tick') FROM generate_series(1,65)
+UNION ALL SELECT nextval('write_tick');
+SELECT count(*) AS written, sum(id+n) AS total FROM generated_values;
+SELECT currval('write_tick') AS calls;
+DROP TABLE generated_values;
+DROP SEQUENCE write_tick;
