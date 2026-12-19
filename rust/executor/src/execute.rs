@@ -337,7 +337,12 @@ impl<'a, 'plan, R: StatementReader> StateFactory<'a, '_, 'plan, R> {
                 Operator::Append { children } => State::new(AppendState {
                     inputs: children
                         .iter()
-                        .map(|node| self.build(node, None, mode))
+                        .map(|node| {
+                            self.build(node, None, mode).map(|state| AppendInput {
+                                state,
+                                ordered: crate::projection::needs_row_order(node),
+                            })
+                        })
                         .collect::<Result<_, _>>()?,
                     current: 0,
                 }),

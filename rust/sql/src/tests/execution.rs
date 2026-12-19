@@ -306,3 +306,25 @@ fn lateral_releases_previous_binding_before_pulling_outer() {
         [(1, 63), (64, 0)].map(|(x, n)| vec![ScalarValue::bigint(x), ScalarValue::bigint(n)])
     );
 }
+
+#[test]
+fn append_delivers_an_ordinary_batch_before_a_diagnostic_arm() {
+    let plan = postgres_select(
+        b"SELECT id FROM sample WHERE id BETWEEN 1 AND 3
+          UNION ALL
+          SELECT 1 / (id - 1) FROM sample WHERE id BETWEEN 1 AND 2 AND id % 2 = 1",
+        0,
+    );
+    let reader = PointReader::default();
+    plan.execute_test(&[], &reader, ExecContext::default(), None, |mut batches| {
+        let demand = NonZeroUsize::new(64).unwrap();
+        // The consumer may stop here. Keep the first arm batched and leave
+        // the failing arm unopened until someone asks for more rows.
+        let rows = batches.next_batch(demand)?.unwrap();
+        assert_eq!(rows, [1, 2, 3].map(|id| vec![ScalarValue::integer(id)]));
+        assert_eq!(reader.closed.load(Ordering::Relaxed), 1);
+        assert!(batches.next_batch(demand).is_err());
+        Ok(())
+    })
+    .unwrap();
+}

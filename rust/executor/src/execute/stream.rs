@@ -223,25 +223,37 @@ impl<E: From<Error>> OperatorState<E> for BindOuterState<'_, E> {
     }
 }
 
+pub(super) struct AppendInput<'a, E> {
+    pub state: State<'a, E>,
+    pub ordered: bool,
+}
+
 pub(super) struct AppendState<'a, E> {
-    pub inputs: Vec<State<'a, E>>,
+    pub inputs: Vec<AppendInput<'a, E>>,
     pub current: usize,
 }
 impl<E: From<Error>> OperatorState<E> for AppendState<'_, E> {
     fn next_batch(&mut self, output: &mut RowBatch, outer: OuterBindings<'_>) -> Result<(), E> {
+        let demand = output.required_rows();
         while let Some(child) = self.inputs.get_mut(self.current) {
-            child.next_batch(output, outer)?;
+            // An ordered arm must not force its siblings into single-row
+            // pulls or make the caller fetch past an ordinary short batch.
+            if child.ordered {
+                output.set_required_rows(NonZeroUsize::MIN);
+            }
+            child.state.next_batch(output, outer)?;
+            output.set_required_rows(demand);
             if !output.is_empty() {
                 break;
             }
-            child.finish_round()?;
+            child.state.finish_round()?;
             self.current += 1;
         }
         Ok(())
     }
     fn rescan(&mut self) -> Result<(), E> {
         for child in self.inputs.iter_mut().take(self.current + 1) {
-            child.rescan()?;
+            child.state.rescan()?;
         }
         self.current = 0;
         Ok(())

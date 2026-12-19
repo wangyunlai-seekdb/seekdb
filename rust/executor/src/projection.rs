@@ -47,9 +47,10 @@ fn check_stages<T, I>(mut node: &crate::plan::Operator<T, I>, mut earlier: bool)
                         .flatten()
                         .any(|expr| !matches!(expr.kind(), PhysicalExprKind::Constant(_)))
             }
-            // Append pulls its arms directly. ScalarApply evaluates its
-            // fused projection and filters together, after pulling outer.
-            Append { children } => return children.iter().any(|child| check_stages(child, earlier)),
+            // Append guards each arm locally. Only propagate a conflict
+            // through the parent if the parent itself can report an error.
+            Append { children } => return earlier && children.iter().any(|child| check_stages(child, true)),
+            // ScalarApply evaluates its fused projection and filters together.
             ScalarApply { outer, .. } => {
                 input = Some(outer);
                 false
