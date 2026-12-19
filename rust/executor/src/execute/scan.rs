@@ -18,8 +18,8 @@ use crate::plan::{IndexNestedLoopJoin, Inner, JoinCondition};
 use crate::retrieval::{AnnScan, FulltextScan};
 use std::sync::atomic::Ordering;
 
-// A cursor can borrow both the table and the index probe. Their addresses
-// are fixed before any state is built, even for an unopened CASE branch.
+// A cursor can borrow both descriptors. Each scan owns its transient
+// data so that closing the cursor also releases that round's rows.
 pub(super) struct Resources<R: StatementReader> {
     table: OnceCell<R::Storage>,
     index: OnceCell<R::Probe>,
@@ -443,7 +443,7 @@ fn validate_tables<R: StatementReader>(
         | Operator::OneRow
         | Operator::Values { .. } => {}
         Operator::TableScan(TableScanOperator { table, .. }) => {
-            reader.prepare(table)?;
+            reader.validate(table)?;
         }
         Operator::ScalarApply { outer, probes } => {
             validate_tables(outer, reader)?;
@@ -455,14 +455,14 @@ fn validate_tables<R: StatementReader>(
             validate_tables(outer, reader)?;
             match inner {
                 crate::plan::Inner::Table(table) => {
-                    reader.prepare(table)?;
+                    reader.validate(table)?;
                 }
                 crate::plan::Inner::Query(plan) => validate_tables(&plan.root, reader)?,
             }
         }
         Operator::IndexNestedLoopJoin(join) => {
             validate_tables(&join.outer, reader)?;
-            reader.prepare(&join.inner.table)?;
+            reader.validate(&join.inner.table)?;
         }
         _ => unreachable!("unary inputs have been traversed"),
     }

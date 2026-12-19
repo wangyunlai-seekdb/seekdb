@@ -95,6 +95,8 @@ pub trait ReadTypes {
 /// Bounds restrict candidate keys. SQL rechecks the predicates used to
 /// derive them, including signed range endpoints and secondary equality.
 pub trait ScanReader: ReadTypes {
+    /// Statement-stable descriptor. Each scan opens a cursor with its own
+    /// position and any data that must be produced afresh on a rescan.
     type Storage;
     type Cursor<'a>: Cursor<Error = Self::Error>
     where
@@ -104,6 +106,14 @@ pub trait ScanReader: ReadTypes {
     fn prepare(&self, table: &Self::Table) -> Result<Self::Storage, Self::Error>;
     fn prepare_selected(&self, table: &Self::Table, _slots: &[usize]) -> Result<Self::Storage, Self::Error> {
         self.prepare(table)
+    }
+    /// Check a source without opening a cursor, including under LIMIT 0.
+    fn validate(&self, table: &Self::Table) -> Result<(), Self::Error> {
+        self.prepare(table).map(drop)
+    }
+    /// May optional lookups replay the results of a previous full scan?
+    fn can_reuse_rows(_storage: &Self::Storage) -> bool {
+        false
     }
     fn scan<'a>(
         &'a self, table: &'a Self::Storage, bounds: ScanBounds,

@@ -31,7 +31,7 @@ use std::ops::RangeInclusive;
 
 pub(crate) enum BaseRead {
     Stored { table: Relation, reads: Vec<(usize, TabletRead)>, with_oid: Option<RowLayout> },
-    Virtual { layout: RowLayout, rows: Vec<Vec<ScalarValue>> },
+    Virtual { layout: RowLayout, source: VirtualSource, oid: Oid },
 }
 
 pub(crate) enum Probe {
@@ -40,30 +40,34 @@ pub(crate) enum Probe {
 }
 
 impl Access<'_> {
+    fn virtual_rows(&self, source: VirtualSource, oid: Oid) -> error::Result<Vec<Vec<ScalarValue>>> {
+        use catalog::SystemView;
+        let (config, settings) = self.settings.ok_or_else(sql_error::invalid_row)?;
+        match source {
+            VirtualSource::System(SystemView::Activity) => Ok(self.instance.backends.rows()),
+            VirtualSource::System(SystemView::Settings) => {
+                Ok(crate::Session::settings_rows(config, settings, self.owner))
+            }
+            VirtualSource::System(SystemView::FileSettings) => crate::system_view::file_settings(config),
+            _ => {
+                let tx = self.owner.map(|owner| self.instance.engine().catalog_transaction(owner));
+                let tx = tx.as_ref().map(|tx| tx as &dyn catalog_storage::Edit);
+                let role = Oid(settings.current_role());
+                let resolver = self.resolver()?;
+                Ok(match source {
+                    VirtualSource::Sequence => vec![resolver.sequence_row(oid, role, tx)?],
+                    VirtualSource::System(view) => resolver.metadata(view, role, tx)?,
+                })
+            }
+        }
+    }
+
     fn open_base(&self, version: &BindingId, slots: Option<&[usize]>) -> error::Result<BaseRead> {
         if let ScanSource::Virtual(source) = version.source {
-            use catalog::SystemView;
-            let (config, settings) = self.settings.ok_or_else(sql_error::invalid_row)?;
-            let rows = match source {
-                VirtualSource::System(SystemView::Activity) => self.instance.backends.rows(),
-                VirtualSource::System(SystemView::Settings) => {
-                    crate::Session::settings_rows(config, settings, self.owner)
-                }
-                VirtualSource::System(SystemView::FileSettings) => crate::system_view::file_settings(config)?,
-                _ => {
-                    let tx = self.owner.map(|owner| self.instance.engine().catalog_transaction(owner));
-                    let tx = tx.as_ref().map(|tx| tx as &dyn catalog_storage::Edit);
-                    let role = Oid(settings.current_role());
-                    let resolver = self.resolver()?;
-                    match source {
-                        VirtualSource::Sequence => vec![resolver.sequence_row(version.version.oid, role, tx)?],
-                        VirtualSource::System(view) => resolver.metadata(view, role, tx)?,
-                    }
-                }
-            };
             return Ok(BaseRead::Virtual {
                 layout: crate::system_view::layout(source.fields()),
-                rows,
+                source,
+                oid: version.version.oid,
             });
         }
         let table = self.resolve(version)?;
@@ -132,7 +136,7 @@ pub(super) fn scan<'a>(
 
 pub(crate) enum QueryCursor<'a> {
     Stored(std::vec::IntoIter<LeafCursor<'a>>, Option<&'a RowLayout>),
-    Virtual { layout: &'a RowLayout, rows: std::slice::Iter<'a, Vec<ScalarValue>> },
+    Virtual { layout: &'a RowLayout, rows: std::vec::IntoIter<Vec<ScalarValue>> },
 }
 
 /// A scan can expose the physical leaf identity without extending the
@@ -177,7 +181,7 @@ impl Cursor for QueryCursor<'_> {
             }
             Self::Virtual { layout, rows } => rows
                 .next()
-                .map(|row| values::Row::new(layout, row.clone())
+                .map(|row| values::Row::new(layout, row)
                     .map(|data| ScanRow { data, origin: None })
                     .map_err(|_| sql_error::invalid_row()))
                 .transpose(),
@@ -210,6 +214,20 @@ impl ScanReader for Access<'_> {
         self.open_base(table, None)
     }
 
+    fn validate(&self, table: &BindingId) -> error::Result<()> {
+        // LIMIT 0 skips scan(), including the sequence read permission check.
+        match table.source {
+            ScanSource::Virtual(VirtualSource::Sequence) => {
+                self.virtual_rows(VirtualSource::Sequence, table.version.oid).map(drop)
+            }
+            _ => self.prepare(table).map(drop),
+        }
+    }
+
+    fn can_reuse_rows(storage: &BaseRead) -> bool {
+        matches!(storage, BaseRead::Stored { .. })
+    }
+
     fn prepare_selected(
         &self,
         table: &BindingId,
@@ -230,10 +248,10 @@ impl ScanReader for Access<'_> {
                     .collect::<error::Result<Vec<_>>>()?;
                 Ok(QueryCursor::Stored(cursors.into_iter(), with_oid.as_ref()))
             }
-            BaseRead::Virtual { layout, rows } if matches!(selection, ScanBounds::Full) => {
+            BaseRead::Virtual { layout, source, oid } if matches!(selection, ScanBounds::Full) => {
                 Ok(QueryCursor::Virtual {
                     layout,
-                    rows: rows.iter(),
+                    rows: self.virtual_rows(*source, *oid)?.into_iter(),
                 })
             }
             _ => Err(sql_error::unsupported()),

@@ -141,6 +141,10 @@ pub(super) fn first_integer<'a, R: StatementReader>(
     let mut entries: Vec<FirstEntry> = Vec::new();
     let mut reservation = memory.reserve();
     let storage = reader.prepare(table)?;
+    if !R::can_reuse_rows(&storage) {
+        // Keep probing the current cursor, but never cache a previous scan.
+        let _ = cache.set(None);
+    }
     let mut rows = reader.scan(&storage, ScanBounds::Full)?;
     // An empty scan must not evaluate a possibly failing outer expression.
     let mut evaluate = Some(evaluate);
@@ -226,6 +230,9 @@ impl<'a> Lookup<'a> {
         control: ExecContext<'_>,
         memory: &'a MemoryBudget,
     ) -> Result<Option<Self>, R::Error> {
+        if !R::can_reuse_rows(storage) {
+            return Ok(None);
+        }
         let mut entries = Vec::new();
         let mut reservation = memory.reserve();
         let mut ranges = Vec::new();
@@ -324,6 +331,9 @@ impl<S> Prepared<'_, S> {
         control: ExecContext<'_>,
         memory: &'a MemoryBudget,
     ) -> Result<Option<IntegerKeys<'a>>, R::Error> {
+        if matches!(self, Self::Table(storage) if !R::can_reuse_rows(storage)) {
+            return Ok(None);
+        }
         let mut rows = self.scan(reader)?;
         let mut keys = Vec::<i64>::new();
         let mut reservation = memory.reserve();
@@ -431,6 +441,10 @@ mod tests {
 
         fn layout(storage: &Self::Storage) -> &RowLayout {
             storage
+        }
+
+        fn can_reuse_rows(_: &RowLayout) -> bool {
+            true
         }
 
         fn prepare(&self, _: &()) -> Result<RowLayout, error::Error> {
