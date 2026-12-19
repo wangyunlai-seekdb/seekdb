@@ -17,6 +17,20 @@ SELECT 'bad'::int4[];
 SELECT id FROM items ORDER BY v;
 SELECT id FROM items ORDER BY v DESC;
 SELECT id FROM items ORDER BY v DESC NULLS LAST;
+CREATE TABLE projected(id smallint, x int);
+--error 22003
+SELECT CAST(40000*a.id AS smallint), q.x FROM items a
+CROSS JOIN LATERAL (SELECT 1/(b.id-2) AS x FROM items b WHERE b.id>=a.id) q;
+--error 22003
+INSERT INTO projected
+SELECT CAST(40000*a.id AS smallint), q.x FROM items a
+CROSS JOIN LATERAL (SELECT 1/(b.id-2) AS x FROM items b WHERE b.id>=a.id) q;
+SELECT count(*) AS copied FROM projected;
+INSERT INTO projected
+SELECT a.id, q.x FROM items a
+CROSS JOIN LATERAL (SELECT 1/(b.id-2) AS x FROM items b WHERE b.id>=a.id) q LIMIT 1;
+SELECT * FROM projected;
+DROP TABLE projected;
 DROP TABLE items;
 
 CREATE TABLE orders(id int PRIMARY KEY, price int, quantity int, discount int, label text);

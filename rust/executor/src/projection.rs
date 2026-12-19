@@ -23,9 +23,10 @@ mod tests;
 // the second. In particular a later input error must not hide an earlier
 // projection error, or emit warnings past that error.
 pub(super) fn needs_row_order<T, I>(mut node: &crate::plan::Operator<T, I>) -> bool {
-    use crate::plan::{Operator, Operator::*};
+    use crate::plan::{Inner, Operator, Operator::*};
     let mut earlier = false;
     loop {
+        let mut input = node.unary_input();
         let may_report = match node {
             Operator::Projection(ProjectionOperator {
                 expressions: crate::plan::Projection::Expressions { items, .. },
@@ -44,9 +45,23 @@ pub(super) fn needs_row_order<T, I>(mut node: &crate::plan::Operator<T, I>) -> b
                         .any(|expr| !matches!(expr.kind(), PhysicalExprKind::Constant(_)))
             }
             IndexNestedLoopJoin(join) => return needs_row_order(&join.outer),
+            NestedLoop {
+                outer,
+                inner: Inner::Query(plan),
+                condition,
+                ..
+            } if condition.lateral => {
+                // LATERAL streams its right plan directly into ON and the
+                // parent projection without a separate query driver.
+                if needs_row_order(outer) {
+                    return true;
+                }
+                input = Some(plan.root());
+                condition.predicates.iter().any(|expr| !simple_predicate(expr))
+            }
             NestedLoop { outer, .. } => return needs_row_order(outer),
             SubqueryFilter { outer, .. } => return earlier || needs_row_order(outer),
-            Operator::Projection(_) => false,
+            Operator::Projection(_) | BindOuter { .. } | Limit(_) => false,
             _ => {
                 earlier = false;
                 false
@@ -56,7 +71,7 @@ pub(super) fn needs_row_order<T, I>(mut node: &crate::plan::Operator<T, I>) -> b
             return true;
         }
         earlier |= may_report;
-        let Some(child) = node.unary_input() else {
+        let Some(child) = input else {
             return false;
         };
         node = child;
@@ -149,7 +164,9 @@ impl<'a> Project<'a> {
     ) -> Result<(), Error> {
         if let Projection::Prefix(width) = self.projection {
             output.clear();
-            output.extend_from_slice(row.get(..*width).ok_or(Error::InvalidRow)?);
+            let prefix = row.get(..*width).ok_or(Error::InvalidRow)?;
+            output.reserve_exact(prefix.len());
+            output.extend_from_slice(prefix);
             return Ok(());
         }
         self.project_with(
@@ -182,7 +199,7 @@ impl<'a> Project<'a> {
         let result = (|| {
             let items = match self.projection {
                 Projection::Prefix(width) => {
-                    output.reserve(*width);
+                    output.reserve_exact(*width);
                     for slot in 0..*width {
                         output.push(get(slot)?.clone());
                     }
@@ -190,7 +207,8 @@ impl<'a> Project<'a> {
                 }
                 Projection::Expressions { items, .. } => items,
             };
-            output.reserve(items.len());
+            // Materializing a row retains its entire allocation, including spare slots.
+            output.reserve_exact(items.len());
             // Forwarded slots may themselves invoke a lazy scalar subquery.
             // Resolve them first so a later calculation cannot mask its error.
             for item in items {
