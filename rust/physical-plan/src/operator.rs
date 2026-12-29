@@ -94,6 +94,7 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
+#[derive(Clone, Copy)]
 pub struct BoundSortKey<'a> {
     pub key: SortKey,
     pub declaration: &'a SqlType,
