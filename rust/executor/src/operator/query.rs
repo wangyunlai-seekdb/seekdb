@@ -228,7 +228,7 @@ pub fn execute<R: StatementReader>(
     let memory = match reader.memory_budget() {
         Some(shared) => shared.for_execution(control),
         None => {
-            let mut budget = MemoryBudget::new(control.memory_budget_bytes(), control.spill_limit());
+            let mut budget = MemoryBudget::new(control.spill_limit());
             budget.sort_target = control.sort_target;
             budget.hash_target = control.hash_target;
             budget
@@ -412,7 +412,7 @@ fn instantiate_node<R: StatementReader>(
                 let Some((index, child)) = children.next() else { return Ok(None) };
                 let Some(mut branch) = inputs.append_child(index)? else { continue };
                 drop(std::mem::take(&mut rows));
-                reservation.resize(0)?;
+                reservation.resize(0);
                 let mut buffer = Vec::new();
                 let selected;
                 if values || !matches!(child, Operator::Scan { access: ScanAccess::Table(_), .. }) {
@@ -1121,7 +1121,7 @@ fn instantiate_node<R: StatementReader>(
                         if remaining == 0 {
                             let last = rows.as_ref().and_then(|rows| rows.last()).ok_or(Error::InvalidRow)?;
                             let values = crate::operator::groups::group_keys(last, keys)?;
-                            reservation.resize(row_bytes(&values))?;
+                            reservation.resize(row_bytes(&values));
                             boundary = Some(values);
                         }
                         return Ok(rows);

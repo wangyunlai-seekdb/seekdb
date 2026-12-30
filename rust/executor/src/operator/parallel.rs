@@ -288,14 +288,13 @@ fn build_keys<R: StatementReader>(
     leader_end: Option<i64>,
     control: ExecContext<'_>,
 ) -> Result<Vec<std::collections::HashSet<i64>>, R::Error> {
-    use std::sync::{atomic::AtomicUsize, Mutex};
+    use std::sync::Mutex;
     let storage = reader.prepare_selected(table, &[slot])?;
     let snapshot = reader.snapshot(&storage, None)?;
     let layout = R::layout(&storage);
     let shards = (0..SHARDS)
         .map(|_| Mutex::new(std::collections::HashSet::new()))
         .collect::<Vec<_>>();
-    let bytes = AtomicUsize::new(0);
     let build = |range| -> Result<(), R::Error> {
         let mut cursor = snapshot.open(range)?;
         while let Some(row) = cursor.advance()? {
@@ -313,12 +312,7 @@ fn build_keys<R: StatementReader>(
             if part.contains(&n) {
                 continue;
             }
-            let before = part.capacity();
             part.try_reserve(1).map_err(|_| MemoryLimit)?;
-            let extra = (part.capacity() - before) * 16;
-            if bytes.fetch_add(extra, Ordering::Relaxed) + extra > control.memory_budget_bytes() {
-                return Err(MemoryLimit.into());
-            }
             part.insert(n);
         }
         Ok(())

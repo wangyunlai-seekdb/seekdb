@@ -704,7 +704,7 @@ impl Session {
 
     fn materialize_cursor(&mut self, name: &str) -> error::Result<()> {
         let probe = self.cancellation_probe();
-        let control = self.read_control(&probe).with_sort_target(self.sort_target());
+        let control = self.read_control(&probe);
         let checks = std::cell::RefCell::default();
         let changes = self.start_cursor(name, &self.read_access()?, control, Some(&checks))?;
         self.finish_command(checks.into_inner());
@@ -755,9 +755,7 @@ impl Session {
             self.describe_writable_query(query, super::Parameters::Simple, 0, &mut Vec::new(), &mut casts)?;
             eager_casts = Some(casts);
             let probe = self.cancellation_probe();
-            let control = self
-                .read_control(&probe)
-                .with_sort_target(self.sort_target());
+            let control = self.read_control(&probe);
             let tx = self.active.as_ref().ok_or_else(sql_error::invalid_row)?;
             let checks = std::cell::RefCell::default();
             (columns, rows) = super::nested::NestedSql::new(self, tx, control).query(

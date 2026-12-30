@@ -18,10 +18,6 @@ use std::time::Instant;
 use sql_function::{ExecutionControl, ExecutionInterruption, FunctionError};
 
 impl ExecutionControl for ExecControl<'_> {
-    fn memory_budget_bytes(&self) -> usize {
-        self.memory_budget_bytes.unwrap_or(sql_function::DEFAULT_MEMORY_BUDGET_BYTES)
-    }
-
     fn check(&self) -> Result<(), FunctionError> {
         (*self).check().map_err(FunctionError::Interrupted)
     }
@@ -30,7 +26,6 @@ impl ExecutionControl for ExecControl<'_> {
 /// The earliest deadline and the signals that can stop this execution.
 #[derive(Clone, Copy, Default)]
 pub struct ExecControl<'a> {
-    memory_budget_bytes: Option<usize>,
     deadline: Option<(Instant, ExecutionInterruption)>,
     cancelled: Option<&'a AtomicBool>,
     disconnected: Option<&'a AtomicBool>,
@@ -52,13 +47,6 @@ impl<'a> ExecControl<'a> {
             deadline: Some((deadline, reason)),
             cancelled,
             ..Self::default()
-        }
-    }
-
-    pub fn with_memory_budget_bytes(self, bytes: usize) -> Self {
-        Self {
-            memory_budget_bytes: Some(bytes),
-            ..self
         }
     }
 

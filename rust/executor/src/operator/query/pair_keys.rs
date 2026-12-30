@@ -27,15 +27,18 @@ pub(super) struct Index {
     first: HashSet<Key>,
     second: HashSet<Key>,
     budget: Reservation,
+    /// PostgreSQL's hashed subplan gives up past `work_mem`.
+    limit: usize,
 }
 
 impl Index {
-    fn new(memory: &MemoryBudget) -> Self {
+    fn new(memory: &MemoryBudget, limit: usize) -> Self {
         Self {
             pairs: HashSet::new(),
             first: HashSet::new(),
             second: HashSet::new(),
             budget: memory.reserve(),
+            limit,
         }
     }
 
@@ -66,7 +69,9 @@ impl Index {
             let target = self.pairs.len().saturating_mul(2).max(16);
             // Allow for the bucket controls, load factor and power-of-two
             // rounding of all three hash tables, including both projections.
-            if self.budget.resize(target.saturating_mul(192)).is_err()
+            let bytes = target.saturating_mul(192);
+            self.budget.resize(bytes);
+            if bytes > self.limit
                 || self.pairs.try_reserve(target - self.pairs.len()).is_err()
                 || self.first.try_reserve(target - self.first.len()).is_err()
                 || self.second.try_reserve(target - self.second.len()).is_err()
@@ -90,7 +95,7 @@ pub(super) fn build<'a, R: StatementReader>(
     mut read: Option<&mut u64>,
 ) -> Result<Option<Index>, R::Error> {
     let mut rows = storage.scan(reader, ScanBounds::Full, None)?;
-    let mut index = Index::new(memory);
+    let mut index = Index::new(memory, control.sort_target.unwrap_or(usize::MAX));
     while let Some(row) = rows.advance()? {
         control.check()?;
         if let Some(count) = read.as_deref_mut() { *count += 1; }

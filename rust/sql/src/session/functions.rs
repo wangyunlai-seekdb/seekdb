@@ -1870,6 +1870,10 @@ impl Session {
         };
         control
             .with_cancellation_probe(probe)
+            // `work_mem` applies to every statement a session runs, the ones
+            // reached through a language handler, a policy check, a view
+            // predicate or a resumed FETCH included.
+            .with_sort_target(self.sort_target())
             .with_hash_target(self.hash_target())
             // PostgreSQL's -1 is unlimited; the quota then never binds.
             .with_spill_limit(self.temp_file_limit().unwrap_or(u64::MAX))

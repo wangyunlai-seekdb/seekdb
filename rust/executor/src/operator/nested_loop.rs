@@ -100,7 +100,7 @@ impl<S> JoinState<S> {
                             *unmatched = false;
                             if output == JoinOutput::Semi {
                                 *inner = None;
-                                reservation.resize(0)?;
+                                reservation.resize(0);
                                 return Ok(Some(vec![std::mem::take(held)]));
                             }
                             if output == JoinOutput::Anti {
@@ -117,7 +117,7 @@ impl<S> JoinState<S> {
                 }
                 *inner = None;
             }
-            reservation.resize(0)?;
+            reservation.resize(0);
             if std::mem::take(unmatched) {
                 let mut row = std::mem::take(held);
                 if let JoinOutput::PreserveLeft { null_width } = output {
@@ -137,7 +137,7 @@ impl<S> JoinState<S> {
             if key.is_some_and(ScalarValue::is_null) {
                 continue;
             }
-            reservation.resize(row_bytes(held))?;
+            reservation.resize(row_bytes(held));
             *inner = Some(probe(held, key)?);
             if let Some(sample) = &mut stats { sample.loops += 1; }
         }
@@ -191,7 +191,7 @@ pub(super) fn preserve_right<E: From<Error> + From<MemoryLimit>>(
                 if rows.len() != 1 || rows[0].len() != left_width {
                     return Err(Error::InvalidRow.into());
                 }
-                reservation.resize(row_bytes(&rows[0]))?;
+                reservation.resize(row_bytes(&rows[0]));
                 if let Some((_, read)) = &mut stats { read.loops += 1; }
                 held = rows.pop();
                 cursor = 0;
@@ -209,7 +209,7 @@ pub(super) fn preserve_right<E: From<Error> + From<MemoryLimit>>(
                 }
             } else {
                 let mut row = held.take().unwrap();
-                reservation.resize(0)?;
+                reservation.resize(0);
                 if let Some(width) = right_width.filter(|_| !matched) {
                     row.resize(left_width + width, ScalarValue::NULL);
                     batch.push(row);

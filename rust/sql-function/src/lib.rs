@@ -33,7 +33,7 @@ pub use builtins::Moments;
 pub use builtins::{record_image_order, record_mismatch};
 pub use context::{
     with_input_context, with_relation_context, with_standalone_context, ExecutionControl, ExecutionServices,
-    FunctionContext, SetContext, DEFAULT_MEMORY_BUDGET_BYTES,
+    FunctionContext, SetContext,
 };
 pub use error::{ExecutionInterruption, FunctionError};
 pub use info::{CallDescription, FunctionInfo};

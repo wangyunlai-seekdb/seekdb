@@ -219,7 +219,7 @@ impl<'a, E: From<Error> + From<MemoryLimit>> Hashed<'a, E> {
             let bytes = group.bytes();
             let groups = self.groups.as_mut().ok_or(Error::InvalidProgram)?;
             if !groups.exceeds_target(bytes) {
-                // Only the statement limit refuses a new group. Any other
+                // Only an allocation failure refuses a new group. Any other
                 // failure is a programming error, not a reason to spill.
                 if let Ok(group) = groups.insert_absent(group, bytes) {
                     group.accumulate::<E>(
@@ -418,7 +418,7 @@ impl<'a, E: From<Error> + From<MemoryLimit>> Hashed<'a, E> {
             return Ok(());
         }
         drop(groups);
-        self.payload.resize(base)?;
+        self.payload.resize(base);
         let Some(next) = spec.split() else {
             return Err(MemoryLimit.into());
         };

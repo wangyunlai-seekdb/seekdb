@@ -13,33 +13,33 @@
 // limitations under the License.
 
 use std::mem::size_of;
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::sync::Arc;
 
 use values::ScalarValue;
-
-pub(super) use sql_function::DEFAULT_MEMORY_BUDGET_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryLimit;
 
 impl From<MemoryLimit> for error::Error {
     fn from(_: MemoryLimit) -> Self {
-        sql_error::Diagnostic::error(sql_error::SqlState::OUT_OF_MEMORY, "query memory limit exceeded").into()
+        sql_error::Diagnostic::error(sql_error::SqlState::OUT_OF_MEMORY, "out of memory").into()
     }
 }
 
+/// The memory account of one statement: the soft targets that tell sort and
+/// hash operators when to spill, and the temporary-file quota. Like
+/// PostgreSQL, a statement has no hard memory limit; `MemoryLimit` is only
+/// reported when an allocation fails.
 #[derive(Clone)]
 pub struct MemoryBudget {
-    limit: usize,
     pub(super) sort_target: Option<usize>,
     pub(super) hash_target: Option<usize>,
-    used: Arc<AtomicUsize>,
     pub(super) spill: Option<super::spill::SpillQuota>,
     pub(super) spill_store: Option<Arc<super::spill::SpillStore>>,
 }
 
 impl MemoryBudget {
-    pub fn new(limit: usize, spill: Option<u64>) -> Self {
+    pub fn new(spill: Option<u64>) -> Self {
         let spill = spill.map(super::spill::SpillQuota::new);
         // TODO: resolve this directory through PostgreSQL-compatible
         // temp_tablespaces/default_tablespace once the executor can see the
@@ -48,10 +48,8 @@ impl MemoryBudget {
             .as_ref()
             .map(|_| Arc::new(super::spill::SpillStore::new(default_spill_dir())));
         Self {
-            limit,
             sort_target: None,
             hash_target: None,
-            used: Arc::default(),
             spill,
             spill_store,
         }
@@ -76,7 +74,6 @@ impl MemoryBudget {
     /// participant may further restrict the limits without resetting usage.
     pub fn for_execution(&self, control: crate::operator::ExecContext<'_>) -> Self {
         let mut budget = self.clone();
-        budget.limit = budget.limit.min(control.memory_budget_bytes());
         budget.sort_target = control.sort_target;
         budget.hash_target = control.hash_target;
         if let Some(limit) = control.spill_limit() {
@@ -110,12 +107,13 @@ fn default_spill_dir() -> std::path::PathBuf {
 
 impl Default for MemoryBudget {
     fn default() -> Self {
-        Self::new(DEFAULT_MEMORY_BUDGET_BYTES, None)
+        Self::new(None)
     }
 }
 
 /// A suspended operator can outlive the borrow that created its reservation.
-/// Cloned budgets share one counter. Only the byte total is synchronized.
+/// The reservation owns its byte total; the budget's targets and quota are
+/// shared with every other reservation of the statement.
 pub struct Reservation {
     budget: MemoryBudget,
     bytes: usize,
@@ -150,26 +148,23 @@ impl Reservation {
     }
 
     pub fn grow(&mut self, bytes: usize) -> Result<(), MemoryLimit> {
-        self.resize(self.bytes.checked_add(bytes).ok_or(MemoryLimit)?)
+        let total = self.bytes.checked_add(bytes).ok_or(MemoryLimit)?;
+        self.resize(total);
+        Ok(())
     }
 
-    pub(super) fn resize(&mut self, bytes: usize) -> Result<(), MemoryLimit> {
-        if bytes > self.bytes {
-            let extra = bytes - self.bytes;
-            self.budget.used.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(extra).filter(|n| *n <= self.budget.limit)
-            }).map_err(|_| MemoryLimit)?;
-        } else {
+    /// Set the charged total. The charge cannot fail: a reservation only
+    /// accounts, the soft targets and the allocation decide what happens.
+    pub(super) fn resize(&mut self, bytes: usize) {
+        if bytes < self.bytes {
             self.release(self.bytes - bytes);
         }
         self.bytes = bytes;
-        Ok(())
     }
 
     pub(super) fn release(&mut self, bytes: usize) {
         if bytes != 0 {
             self.bytes -= bytes;
-            self.budget.used.fetch_sub(bytes, Ordering::Relaxed);
         }
     }
 }

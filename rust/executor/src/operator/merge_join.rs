@@ -183,7 +183,7 @@ where E: From<Error> + From<MemoryLimit> + From<ReadInterruption> {
                     if let Some(s) = &mut replay { s.loops += 1; }
                 }
                 seen_left = true;
-                current.resize(row_bytes(&rows[0]))?;
+                current.resize(row_bytes(&rows[0]));
                 left = rows.pop();
                 cursor = 0;
             }
@@ -197,7 +197,7 @@ where E: From<Error> + From<MemoryLimit> + From<ReadInterruption> {
             }
             if !matches || cursor == group.len() {
                 left = None;
-                current.resize(0)?;
+                current.resize(0);
             }
             batch.push(output);
         }

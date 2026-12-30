@@ -69,11 +69,9 @@ impl Cache {
         Self {
             strategy,
             entries: RefCell::default(),
-            remaining: Cell::new(
-                memory
-                    .sort_target
-                    .unwrap_or(crate::operator::memory::DEFAULT_MEMORY_BUDGET_BYTES / 16),
-            ),
+            // PostgreSQL sizes a Memoize node by `work_mem`; without a
+            // target the cache is not bounded.
+            remaining: Cell::new(memory.sort_target.unwrap_or(usize::MAX)),
             stats: Cell::default(),
         }
     }

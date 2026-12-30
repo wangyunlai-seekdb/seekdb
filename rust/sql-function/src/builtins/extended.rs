@@ -872,7 +872,8 @@ pub(crate) fn jsonb_path_operator(call: &FunctionCall<'_>) -> Result<ScalarValue
             path,
             vars,
             silent,
-            control.memory_budget_bytes(),
+            // PostgreSQL bounds jsonpath evaluation by the stack depth only.
+            usize::MAX,
             || control.check(),
         )
         .map(text)
@@ -881,7 +882,7 @@ pub(crate) fn jsonb_path_operator(call: &FunctionCall<'_>) -> Result<ScalarValue
             document,
             path,
             oid == procedure::JSONB_PATH_EXISTS_OPR,
-            control.memory_budget_bytes(),
+            usize::MAX,
             || control.check(),
         )
         .map(|value| value.map_or(ScalarValue::NULL, ScalarValue::boolean))
@@ -890,7 +891,7 @@ pub(crate) fn jsonb_path_operator(call: &FunctionCall<'_>) -> Result<ScalarValue
             EvaluationError::InvalidPath => Error::InvalidText,
             EvaluationError::Input(error) => super::cast::json_error(document, error),
             EvaluationError::MemoryLimit => Error::Function(Box::new(sql_error::Diagnostic::error(
-                sql_error::SqlState::OUT_OF_MEMORY, "query memory limit exceeded",
+                sql_error::SqlState::OUT_OF_MEMORY, "out of memory",
             ))),
             EvaluationError::Interrupted(error) => error,
         })

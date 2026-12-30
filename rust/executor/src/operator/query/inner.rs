@@ -13,7 +13,9 @@
 // limitations under the License.
 
 //! Rescan a table directly or reuse an uncorrelated inner query's result.
-//! Both the child and the retained rows charge the same statement budget.
+//! Both the child and the retained rows charge the statement's account,
+//! whose only bounds are the `work_mem` and hash targets and the
+//! temporary-file quota.
 
 use super::*;
 use crate::operator::memory::Reservation;
@@ -97,9 +99,9 @@ pub(super) enum Prepared<'a, S> {
         values: Vec<Vec<ScalarValue>>,
         _memory: Reservation,
     },
-    /// The rows that fit the memory budget, then the rest in insertion
-    /// order in one temporary file. Every scan reads the file from the
-    /// start; key lookups fall back to scans.
+    /// The rows that fit `work_mem`, as PostgreSQL's tuplestore, then the
+    /// rest in insertion order in one temporary file. Every scan reads the
+    /// file from the start; key lookups fall back to scans.
     Spilled {
         layout: RowLayout,
         prefix: Vec<Vec<ScalarValue>>,
@@ -149,7 +151,7 @@ pub(super) fn materialize<'a, R: StatementReader>(
 ) -> Result<Prepared<'a, R::Storage>, R::Error> {
     let mut reservation = memory.reserve();
     let mut values = Vec::new();
-    // Rows past the budget go to one temporary file, after the rows already
+    // Rows past `work_mem` go to one temporary file, after the rows already
     // in memory, so the input order survives.
     let codec = crate::operator::spill::RowCodec::new(plan.output.clone());
     let mut spilled: Option<crate::operator::spill::SpillPartition> = None;
@@ -164,7 +166,8 @@ pub(super) fn materialize<'a, R: StatementReader>(
             while let Some(batch) = input(NonZeroUsize::new(64).unwrap())? {
                 control.check()?;
                 for row in batch {
-                    if spilled.is_none() && reservation.grow(row_bytes(&row)).is_ok() {
+                    let bytes = row_bytes(&row);
+                    if spilled.is_none() && !reservation.exceeds_sort_target(bytes) && reservation.grow(bytes).is_ok() {
                         values.push(row);
                         continue;
                     }
@@ -297,7 +300,7 @@ pub(super) fn exists<'a, R: StatementReader>(
                         control.check()?;
                         let Some(value) = row.get(slot.0).ok_or_else(R::invalid_row)?
                             .as_i64().map_err(physical_expr::Error::from)? else { continue };
-                        if !insert_key(&mut keys, &mut reservation, value) { return Ok(()); }
+                        if !insert_key(&mut keys, &mut reservation, value, control.sort_target.unwrap_or(usize::MAX)) { return Ok(()); }
                     }
                 }
                 complete = true;
@@ -387,10 +390,12 @@ pub(super) fn integer_lookup<'a, R: StatementReader>(
         if cache.get().is_none() && entries.len() == entries.capacity() {
             let allocated = entries.try_reserve(1).is_ok();
             let bytes = entries.capacity().saturating_mul(size_of::<FirstEntry>());
-            if !allocated || bytes > control.memory_budget_bytes() / 4 || reservation.resize(bytes).is_err() {
+            // PostgreSQL keeps a scalar subplan's first row only; the rows
+            // cached here are bounded by `work_mem`, then the cache is dropped.
+            if !allocated || bytes > control.sort_target.unwrap_or(usize::MAX) {
                 let _ = cache.set(None);
                 entries = Vec::new();
-                reservation.resize(0)?;
+                reservation.resize(0);
             }
         }
         if cache.get().is_none() {
@@ -426,12 +431,19 @@ pub(super) struct TextKeys {
 
 pub(super) use values::float_key;
 
-fn insert_key(keys: &mut std::collections::HashSet<i64>, reservation: &mut Reservation, value: i64) -> bool {
+/// PostgreSQL's hashed subplan gives up when its key set would not fit
+/// `work_mem`, and the caller scans the subplan instead.
+fn insert_key(
+    keys: &mut std::collections::HashSet<i64>,
+    reservation: &mut Reservation,
+    value: i64,
+    limit: usize,
+) -> bool {
     if keys.len() == keys.capacity() {
         let target = keys.len().saturating_mul(2).max(16);
-        if reservation.resize(target.saturating_mul(24)).is_err()
-            || keys.try_reserve(target - keys.len()).is_err()
-        {
+        let bytes = target.saturating_mul(24);
+        reservation.resize(bytes);
+        if bytes > limit || keys.try_reserve(target - keys.len()).is_err() {
             return false;
         }
     }
@@ -490,10 +502,13 @@ impl<'m, S> Prepared<'m, S> {
                     break;
                 }
                 let bytes = retained.saturating_add(values.capacity().saturating_mul(size_of::<Vec<ScalarValue>>()));
-                if bytes > InnerReuse::buffer_limit(control.memory_budget_bytes()) || reservation.resize(bytes).is_err() {
+                // PostgreSQL's Materialize node fills up to `work_mem`; past
+                // it the plan rescans the inner side instead.
+                if bytes > control.sort_target.unwrap_or(usize::MAX) {
                     complete = false;
                     break;
                 }
+                reservation.resize(bytes);
                 values.push(row);
             }
             drop(rows);
@@ -511,7 +526,7 @@ impl<'m, S> Prepared<'m, S> {
         let mut entries = Vec::new();
         let mut buckets = std::collections::HashMap::new();
         let extra = values.len().saturating_mul(size_of::<Entry>() + 64).saturating_add(layout.heap_bytes());
-        if extra > control.memory_budget_bytes() / 4 || entries.try_reserve_exact(values.len()).is_err()
+        if extra > control.hash_target.unwrap_or(usize::MAX) || entries.try_reserve_exact(values.len()).is_err()
             || buckets.try_reserve(values.len()).is_err() || _memory.grow(extra).is_err()
         {
             return Ok(Self::Rows { layout, values, _memory });
@@ -576,10 +591,11 @@ impl<'m, S> Prepared<'m, S> {
             let bytes = retained
                 .saturating_add(columns.heap_bytes())
                 .saturating_add(entries.capacity().saturating_mul(size_of::<Entry>()));
-            if bytes > control.memory_budget_bytes() / 4 || reservation.resize(bytes).is_err() {
+            if bytes > control.hash_target.unwrap_or(usize::MAX) {
                 complete = false;
                 break;
             }
+            reservation.resize(bytes);
             entries.push((key, entries.len(), values));
         }
         drop(rows);
@@ -608,7 +624,7 @@ impl<'m, S> Prepared<'m, S> {
 
     /// Only used for equality ANY in a WHERE clause. A NULL inner
     /// value cannot make the predicate true. Discard an incomplete
-    /// hash table when the statement budget runs out.
+    /// hash table when `work_mem` runs out.
     pub(super) fn text_keys<'a, R: StatementReader<Storage = S>>(
         &self, reader: &R, slot: physical_expr::InputSlot, control: ExecContext<'_>, memory: &'a MemoryBudget, mut read: Option<&mut u64>,
     ) -> Result<Option<TextKeys>, R::Error> {
@@ -624,9 +640,10 @@ impl<'m, S> Prepared<'m, S> {
                 else { continue };
             if keys.contains(value) { continue; }
             retained = retained.saturating_add(value.len()).saturating_add(64);
-            if reservation.resize(retained).is_err() || keys.try_reserve(1).is_err() {
+            if retained > control.sort_target.unwrap_or(usize::MAX) || keys.try_reserve(1).is_err() {
                 return Ok(None);
             }
+            reservation.resize(retained);
             keys.insert(value.to_vec());
         }
         Ok(Some(TextKeys { keys, _memory: reservation }))
@@ -662,7 +679,7 @@ impl<'m, S> Prepared<'m, S> {
                 ScalarValueView::Float64 { value, .. } => float_key(value),
                 v => v.as_i64().map_err(physical_expr::Error::from)?.ok_or_else(R::invalid_row)?,
             };
-            if !insert_key(&mut keys, &mut reservation, value) { return Ok(None); }
+            if !insert_key(&mut keys, &mut reservation, value, control.sort_target.unwrap_or(usize::MAX)) { return Ok(None); }
         }
         Ok(Some(NumericKeys {
             keys,
