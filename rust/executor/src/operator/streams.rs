@@ -30,8 +30,9 @@ pub(super) fn with_context<T>(
     control: ExecContext<'_>,
     run: impl FnOnce(physical_expr::EvalContext<'_>, &MemoryBudget) -> T,
 ) -> T {
-    let mut memory = MemoryBudget::new(control.memory_budget_bytes(), control.spill_limit());
+    let mut memory = MemoryBudget::new(control.spill_limit());
     memory.sort_target = control.sort_target;
+    memory.hash_target = control.hash_target;
     physical_expr::with_standalone_context(|eval| {
         let execution = control.execution();
         run(eval.with_control(&execution), &memory)
@@ -72,7 +73,7 @@ impl<E: From<MemoryLimit>> Stream<E> {
             let bytes = batch.iter().try_fold(slots, |n, row| {
                 n.checked_add(row_bytes(row)).ok_or(MemoryLimit)
             })?;
-            self.retained.resize(bytes)?;
+            self.retained.resize(bytes);
             self.rows = batch.into_iter();
         }
         Ok(true)

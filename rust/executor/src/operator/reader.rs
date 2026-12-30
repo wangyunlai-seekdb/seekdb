@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 use values::{RowAccess, ScalarValue};
 
 use crate::operator::{CandidateLookup, FulltextSource, MemoryLimit, ScanBounds};
-use sql_function::ExecutionControl;
 
 pub use sql_function::ExecutionInterruption as ReadInterruption;
 
@@ -411,12 +410,7 @@ impl<'a> ExecContext<'a> {
         self.execution
     }
 
-    pub fn with_memory_budget_bytes(self, bytes: usize) -> Self {
-        Self { execution: self.execution.with_memory_budget_bytes(bytes), ..self }
-    }
-
-    /// Each sort has its own soft target. The statement memory limit
-    /// remains in force for in-memory keys and other operators.
+    /// Each sort has its own soft target, PostgreSQL's `work_mem`.
     pub fn with_sort_target(self, bytes: usize) -> Self {
         Self {
             sort_target: Some(bytes),
@@ -444,7 +438,7 @@ impl<'a> ExecContext<'a> {
             hash_target: self.hash_target.map(|bytes| bytes / participants),
             // The temporary-file limit stays whole: every participant shares
             // the statement's quota, so their files add up to one limit.
-            ..self.with_memory_budget_bytes(self.memory_budget_bytes() / participants)
+            ..self
         }
     }
 
@@ -456,12 +450,11 @@ impl<'a> ExecContext<'a> {
         self.spill_limit
     }
 
-    pub fn memory_budget_bytes(self) -> usize {
-        self.execution.memory_budget_bytes()
-    }
-
+    /// Account bytes retained past a single plan, as a statement-wide
+    /// total. Like PostgreSQL, the total is not capped; only an overflow
+    /// of the counter itself is reported.
     pub fn account_bytes(self, used: &mut usize, bytes: usize) -> Result<(), MemoryLimit> {
-        *used = used.checked_add(bytes).filter(|n| *n <= self.memory_budget_bytes()).ok_or(MemoryLimit)?;
+        *used = used.checked_add(bytes).ok_or(MemoryLimit)?;
         Ok(())
     }
 

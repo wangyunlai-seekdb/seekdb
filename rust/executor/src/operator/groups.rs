@@ -103,7 +103,7 @@ pub(super) fn set_op<E: From<Error> + From<MemoryLimit>>(
                 Some(key) => same_group(key, &row, &bound)?,
                 None => false,
             } {
-                memory.resize(row_bytes(&row))?;
+                memory.resize(row_bytes(&row));
                 previous = Some(row.clone());
                 right = 0;
                 seen_left = false;
@@ -153,7 +153,7 @@ pub(super) fn distinct<E: From<Error> + From<MemoryLimit>>(
                 }
             }
             let key = group_keys(&row, keys)?;
-            memory.resize(row_bytes(&key))?;
+            memory.resize(row_bytes(&key));
             previous = Some(key);
             keep.push(row);
         }
@@ -199,7 +199,7 @@ pub(super) fn window_aggregates<E: From<Error> + From<MemoryLimit>>(
     run(&mut |max| {
         if ready.len() == 0 {
             totals.clear();
-            result_memory.resize(0)?;
+            result_memory.resize(0);
             let mut rows = Vec::new();
             let mut key: Option<Vec<ScalarValue>> = None;
             let mut key_memory = budget.reserve();
@@ -229,13 +229,13 @@ pub(super) fn window_aggregates<E: From<Error> + From<MemoryLimit>>(
                 } else {
                     if !same_partition {
                         let values = group_keys(row, keys)?;
-                        partition_memory.resize(row_bytes(&values))?;
+                        partition_memory.resize(row_bytes(&values));
                         partition = Some(values);
                         group = Group::new(&[], &[], expressions)?;
-                        state_memory.resize(group.bytes())?;
+                        state_memory.resize(group.bytes());
                     }
                     let values = group_keys(row, peers)?;
-                    key_memory.resize(row_bytes(&values))?;
+                    key_memory.resize(row_bytes(&values));
                     key = Some(values);
                 }
                 group.accumulate::<E>(row, expressions, layout, eval, &mut state_memory)?;
@@ -245,7 +245,7 @@ pub(super) fn window_aggregates<E: From<Error> + From<MemoryLimit>>(
                 return Ok(None);
             }
             totals = group.window_result(expressions,eval)?;
-            result_memory.resize(row_bytes(&totals))?;
+            result_memory.resize(row_bytes(&totals));
             ready = rows.into_iter();
         }
         check()?;
@@ -291,7 +291,7 @@ impl StreamingRows {
     pub(super) fn new(width: usize, budget: &MemoryBudget) -> Result<Self, MemoryLimit> {
         let prior = vec![ScalarValue::NULL; width];
         let mut retained = budget.reserve();
-        retained.resize(row_bytes(&prior))?;
+        retained.resize(row_bytes(&prior));
         Ok(Self { number: 0, stopped: false, prior, retained, previous: None, memory: budget.reserve() })
     }
 
@@ -319,7 +319,7 @@ impl StreamingRows {
                     .unwrap_or(false)
             {
                 let key = group_keys(row, keys)?;
-                memory.resize(row_bytes(&key))?;
+                memory.resize(row_bytes(&key));
                 *previous = Some(key);
                 *number = 0;
                 *stopped = false;
@@ -346,7 +346,7 @@ impl StreamingRows {
                 *row.get_mut(output.0).ok_or(Error::MissingInput)? = value;
             }
             *stopped = !run_condition::accepts(row, pass)?;
-            retained.resize(row_bytes(prior))?;
+            retained.resize(row_bytes(prior));
         }
         Ok(Some(rows))
     }
@@ -1042,7 +1042,7 @@ pub(super) fn grouping_sets<E: From<Error> + From<MemoryLimit>>(
             if !rows.is_empty() || keys.is_empty() {
                 let first = rows.get(cursor).map(SortRow::values).transpose()?.unwrap_or_default();
                 let mut group = Group::new(first, keys, exprs)?;
-                memory.resize(group.bytes())?;
+                memory.resize(group.bytes());
                 while let Some(row) = rows.get(cursor) {
                     if cursor.is_multiple_of(1024) { check()?; }
                     let values = row.values()?;
@@ -1051,7 +1051,7 @@ pub(super) fn grouping_sets<E: From<Error> + From<MemoryLimit>>(
                     cursor += 1;
                 }
                 out.push(group.finish(&mut memory, params, eval, keys, exprs, layout, check)?);
-                memory.resize(0)?;
+                memory.resize(0);
             }
             if cursor == rows.len() {
                 set += 1;
@@ -1105,7 +1105,7 @@ pub(super) fn aggregate<E: From<Error> + From<MemoryLimit>>(
                 if let Some(last) = group.take() {
                     out.push(last.finish(&mut memory, params, eval, keys, exprs, layout, check)?);
                 }
-                memory.resize(0)?;
+                memory.resize(0);
                 break;
             };
             if !group
@@ -1118,7 +1118,7 @@ pub(super) fn aggregate<E: From<Error> + From<MemoryLimit>>(
                 if let Some(old) = group.take() {
                     out.push(old.finish(&mut memory, params, eval, keys, exprs, layout, check)?);
                 }
-                memory.resize(new.bytes())?;
+                memory.resize(new.bytes());
                 group = Some(new);
             }
             group.as_mut().unwrap().accumulate::<E>(&row, exprs,layout,eval,&mut memory)?;

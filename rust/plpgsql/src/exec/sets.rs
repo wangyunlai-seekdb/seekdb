@@ -20,7 +20,7 @@ use sql_spi::{Host, Purpose, Set as SetContext};
 use values::ScalarValue;
 
 fn memory_limit() -> Diagnostic {
-    Diagnostic::error(SqlState::OUT_OF_MEMORY, "query memory limit exceeded")
+    Diagnostic::error(SqlState::OUT_OF_MEMORY, "out of memory")
 }
 
 pub(crate) struct SetResult<'a> {

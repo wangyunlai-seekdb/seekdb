@@ -26,7 +26,6 @@ pub(in crate::session) struct Portals {
     entries: RefCell<BTreeMap<String, Entry>>,
     serial: Cell<u64>,
     unnamed: Cell<u64>,
-    used: Cell<usize>,
 }
 
 struct Entry {
@@ -46,7 +45,6 @@ pub(super) struct Rows {
     position: i64,
     complete: bool,
     failed: bool,
-    bytes: usize,
 }
 
 pub(super) use parser::CursorMotion as Motion;
@@ -125,25 +123,10 @@ impl Portals {
         locator: Option<catalog::RelationVersion>,
         scroll: bool,
         pinned: bool,
-        control: ExecContext<'_>,
     ) -> error::Result<u64> {
         self.available(name)?;
-        let bytes = columns.iter().fold(
-            size_of::<Entry>() + size_of::<String>() + name.len() + source.len(),
-            |n, c| {
-                n.saturating_add(
-                    size_of::<SelectColumn>()
-                        + c.name.len()
-                        + c.original_name.len()
-                        + c.table.len()
-                        + c.original_table.len()
-                        + c.schema.len(),
-                )
-            },
-        );
         let info = super::cursor::Info::new(source)?;
         let id = self.serial.get().checked_add(1).ok_or(MemoryLimit)?;
-        self.charge(bytes, control)?;
         let data = Rows {
             locator,
             columns: columns[..columns.len() - usize::from(locator.is_some())].to_vec(),
@@ -154,7 +137,6 @@ impl Portals {
             position: 0,
             complete: false,
             failed: false,
-            bytes,
         };
         self.entries.borrow_mut().insert(
             name.into(),
@@ -167,17 +149,6 @@ impl Portals {
         );
         self.serial.set(id);
         Ok(id)
-    }
-
-    fn charge(&self, bytes: usize, control: ExecContext<'_>) -> error::Result<()> {
-        let total = self
-            .used
-            .get()
-            .checked_add(bytes)
-            .filter(|n| *n <= control.memory_budget_bytes())
-            .ok_or(MemoryLimit)?;
-        self.used.set(total);
-        Ok(())
     }
 
     pub(super) fn id(&self, name: &str) -> error::Result<u64> {
@@ -223,10 +194,9 @@ impl Portals {
             )
             .into());
         }
-        let rows = entry.data.as_ref().ok_or_else(|| Diagnostic::error(
+        entry.data.as_ref().ok_or_else(|| Diagnostic::error(
             SqlState::INVALID_CURSOR_STATE, format!(r#"cannot drop active portal "{name}""#),
         ))?;
-        self.used.set(self.used.get() - rows.bytes);
         entries.remove(name);
         Ok(())
     }
@@ -235,10 +205,7 @@ impl Portals {
         // with_rows takes the payload while a portal is executing. Its
         // caller owns that payload and must be able to return it afterwards.
         self.entries.borrow_mut().retain(|_, entry| {
-            let Some(rows) = &entry.data else { return true };
-            if entry.pinned { return true; }
-            self.used.set(self.used.get() - rows.bytes);
-            false
+            entry.data.is_none() || entry.pinned
         });
     }
 
@@ -249,9 +216,6 @@ impl Portals {
     pub(super) fn rollback(&self, mark: u64) {
         self.entries.borrow_mut().retain(|_, entry| {
             if entry.id > mark {
-                if let Some(rows) = &entry.data {
-                    self.used.set(self.used.get() - rows.bytes);
-                }
                 return false;
             }
             true
@@ -260,23 +224,13 @@ impl Portals {
 
     pub(in crate::session) fn clear(&mut self) {
         self.entries.get_mut().clear();
-        self.used.set(0);
     }
 }
 
-fn row_bytes(row: &Row) -> usize {
-    row.iter().fold(
-        2 * size_of::<Row>() + row.capacity() * size_of::<ScalarValue>(),
-        |n, v| n.saturating_add(v.retained_payload_bytes()),
-    )
-}
-
 impl Rows {
-    fn skip_prefix(&mut self, through: i64, portals: &Portals) {
+    fn skip_prefix(&mut self, through: i64) {
         while !self.cache.is_empty() && self.seen - (self.cache.len() as i64) < through {
-            let bytes = row_bytes(&self.cache.pop_front().unwrap());
-            portals.used.set(portals.used.get() - bytes);
-            self.bytes -= bytes;
+            self.cache.pop_front();
         }
         if self.cache.capacity() > 4 && self.cache.len() < self.cache.capacity() / 4 {
             self.cache.shrink_to_fit();
@@ -285,7 +239,6 @@ impl Rows {
 
     fn fill(
         &mut self,
-        portals: &Portals,
         control: ExecContext<'_>,
         target: Option<i64>,
         mut pull: impl FnMut() -> error::Result<Option<Row>>,
@@ -297,11 +250,8 @@ impl Rows {
                 break;
             };
             if !self.scroll && target.is_some() {
-                self.skip_prefix(self.seen, portals);
+                self.skip_prefix(self.seen);
             }
-            let bytes = row_bytes(&row);
-            portals.charge(bytes, control)?;
-            self.bytes += bytes;
             self.cache.push_back(row);
             self.seen += 1;
         }
@@ -310,7 +260,6 @@ impl Rows {
 
     fn advance(
         &mut self,
-        portals: &Portals,
         control: ExecContext<'_>,
         motion: Motion,
         is_move: bool,
@@ -334,15 +283,15 @@ impl Rows {
         let target = match motion {
             Motion::Traverse(n) | Motion::Relative(n) => old.saturating_add(n),
             Motion::Absolute(n) if n < 0 => {
-                self.fill(portals, control, None, &mut pull)?;
+                self.fill(control, None, &mut pull)?;
                 self.seen + 1 + n
             }
             Motion::Absolute(n) => n,
         };
-        self.fill(portals, control, Some(target), pull)?;
+        self.fill(control, Some(target), pull)?;
         self.position = target.clamp(0, self.seen + 1);
         if !self.scroll {
-            self.skip_prefix(self.position - 1, portals);
+            self.skip_prefix(self.position - 1);
         }
         let moved = match motion {
             Motion::Traverse(n) if n > 0 => self.position.min(self.seen) - old.min(self.seen),

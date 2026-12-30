@@ -2,3 +2,4 @@ test: psql_commands
 test: spill_sort
 test: spill_hash
 test: spill_settings
+test: spill_budget

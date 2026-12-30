@@ -57,7 +57,7 @@ pub(super) fn merge<E: From<Error> + From<MemoryLimit>>(
                     let next = if side == 0 { left(NonZeroUsize::MIN)? } else { right(NonZeroUsize::MIN)? };
                     if let Some(mut row) = next {
                         if row.len() != 1 { return Err(Error::InvalidRow.into()); }
-                        reservations[side].resize(crate::operator::memory::row_bytes(&row[0]))?;
+                        reservations[side].resize(crate::operator::memory::row_bytes(&row[0]));
                         lookahead[side] = row.pop();
                     } else {
                         done[side] = true;
@@ -71,7 +71,7 @@ pub(super) fn merge<E: From<Error> + From<MemoryLimit>>(
                 [Some(a), Some(b)] => usize::from(compare_rows(a, b, keys)?.is_gt()),
             };
             rows.push(lookahead[side].take().ok_or(Error::InvalidRow)?);
-            reservations[side].resize(0)?;
+            reservations[side].resize(0);
         }
         Ok((!rows.is_empty()).then_some(rows))
     })
@@ -316,8 +316,7 @@ impl<'a, E: From<Error> + From<MemoryLimit>> Sort<'a, E> {
         // `work_mem` is the soft target of a sort, like PostgreSQL's tuplesort:
         // past it the payloads move to a partition and the keys stay in
         // memory; when nothing can be offloaded, or the keys alone still do
-        // not fit, the rows become sorted runs and a merge. The statement
-        // limit binds the same way. An incremental sort streams one group
+        // not fit, the rows become sorted runs and a merge. An incremental sort streams one group
         // at a time and cannot merge, so past the target it only offloads.
         if self.memory.exceeds_sort_target(additional) || self.memory.grow(additional).is_err() {
             let offloaded = self.offload_payloads(rows, &mut row)?;
@@ -529,8 +528,9 @@ impl<'a, E: From<Error> + From<MemoryLimit>> Sort<'a, E> {
     }
 
     /// Buffer rows for the next run. The buffer becomes a run when the next
-    /// row would cross the sort target (or the memory limit when no target
-    /// is set), so each run is about the size of the in-memory sort.
+    /// row would cross the sort target, so each run is about the size of
+    /// the in-memory sort. Without a target the run is unbounded, as
+    /// PostgreSQL has no statement memory limit either.
     fn retain_run(&mut self, rows: &mut Vec<SortRow>, row: SortRow) -> Result<(), E> {
         let (additional, _) = growth(rows, &row);
         if rows.is_empty()
@@ -688,7 +688,7 @@ impl<'a, E: From<Error> + From<MemoryLimit>> Sort<'a, E> {
         }
         if self.sorted.len() == 0 {
             self.sorted = Vec::new().into_iter();
-            self.memory.resize(self.pending.as_ref().map_or(0, SortRow::retained_bytes))?;
+            self.memory.resize(self.pending.as_ref().map_or(0, SortRow::retained_bytes));
             self.loaded = self.pending.is_none();
             if let Some(spill) = &self.spill {
                 self.stats.spill = Some(spill.summary());

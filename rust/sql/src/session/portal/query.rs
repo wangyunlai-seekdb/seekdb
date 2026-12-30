@@ -73,9 +73,6 @@ impl Portals {
         }
         self.entries.borrow_mut().retain(|_, entry| {
             if !entry.pinned {
-                if let Some(rows) = &entry.data {
-                    self.used.set(self.used.get() - rows.bytes);
-                }
             }
             entry.pinned
         });
@@ -100,13 +97,9 @@ impl Portals {
         } = query;
         let scroll = scroll.unwrap_or_else(|| plan.supports_backward_scan());
         let bindings = access.bindings.into_inner();
-        let bytes =
-            size_of::<Query>() + super::row_bytes(&parameters) + bindings.capacity() * size_of::<Binding>();
-        let id = self.open(name, source, plan.columns(), locator, scroll, pinned, control)?;
-        // A failed OPEN must not reserve a name or leak the entry's charge.
+        let id = self.open(name, source, plan.columns(), locator, scroll, pinned)?;
+        // A failed OPEN must not reserve a name.
         let result = self.with_rows(name, id, |rows| {
-            self.charge(bytes, control)?;
-            rows.bytes += bytes;
             rows.query = Some(Box::new(Query {
                 execution: QueryExecution::start(plan.into_physical(), parameters, &access.memory.for_execution(control)),
                 bindings,
@@ -133,10 +126,8 @@ impl Rows {
         is_move: bool,
     ) -> error::Result<u64> {
         let control = run.control;
-        let portals = &session.portals;
         let Some(mut query) = self.query.take() else {
             return self.advance(
-                portals,
                 control,
                 motion,
                 is_move,
@@ -163,7 +154,7 @@ impl Rows {
         query.casts.validate_live(&access)?;
         let spi = Spi::new(session, &access, run, pending.is_some());
         let n = spi.evaluate(|eval| {
-            self.advance(portals, control, motion, is_move, || {
+            self.advance(control, motion, is_move, || {
                 query.execution.next(&access, control, eval)
             })
         })?;

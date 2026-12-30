@@ -75,7 +75,7 @@ pub(crate) fn apply<E: From<Error> + From<MemoryLimit>>(
                     continue;
                 }
                 stopped = None;
-                memory.resize(0)?;
+                memory.resize(0);
             }
             if accepts(&row, &conditions.stop)? {
                 if accepts(&row, &conditions.recheck)? {
@@ -87,7 +87,7 @@ pub(crate) fn apply<E: From<Error> + From<MemoryLimit>>(
                 }
             } else {
                 let key = group_keys(&row, partition)?;
-                memory.resize(row_bytes(&key))?;
+                memory.resize(row_bytes(&key));
                 stopped = Some(key);
                 if keys.is_empty() {
                     break;

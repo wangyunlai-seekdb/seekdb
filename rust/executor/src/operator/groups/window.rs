@@ -70,7 +70,7 @@ impl NonNulls {
     fn rebuild(
         &mut self, rows: &[Row], eval: physical_expr::EvalContext<'_>, memory: &mut Reservation,
     ) -> Result<(), GroupError> {
-        memory.resize(0)?;
+        memory.resize(0);
         for (slot, positions) in &mut self.0 {
             positions.clear();
             for (index, row) in rows.iter().enumerate() {
@@ -158,12 +158,12 @@ impl Position {
         self.peer_start = self.row;
         self.dense_rank += 1;
         let key = group_keys(&rows[self.row], peers)?;
-        memory.resize(row_bytes(&key))?;
+        memory.resize(row_bytes(&key));
         self.peer_end += 1;
         while self.peer_end < rows.len() && same_group(&key, &rows[self.peer_end], bound)? {
             self.peer_end += 1;
         }
-        memory.resize(0)?;
+        memory.resize(0);
         Ok(())
     }
 
@@ -373,7 +373,7 @@ pub(crate) fn window_rows<E: From<Error> + From<MemoryLimit>>(
             position = Position::default();
             stopped = false;
             aggregate = None;
-            state_memory.resize(0)?;
+            state_memory.resize(0);
             groups.clear();
             let mut partition = None::<Row>;
             loop {
@@ -399,12 +399,12 @@ pub(crate) fn window_rows<E: From<Error> + From<MemoryLimit>>(
                     }
                 } else {
                     let key = group_keys(row, keys)?;
-                    key_memory.resize(row_bytes(&key))?;
+                    key_memory.resize(row_bytes(&key));
                     partition = Some(key);
                 }
                 rows.push(pending.next().unwrap());
             }
-            key_memory.resize(0)?;
+            key_memory.resize(0);
             non_nulls.rebuild(&rows, eval, &mut index_memory).map_err(GroupError::into_operator::<E>)?;
         }
         if rows.is_empty() {
@@ -423,7 +423,7 @@ pub(crate) fn window_rows<E: From<Error> + From<MemoryLimit>>(
                 }
             }
             groups.push(rows.len());
-            group_memory.resize(groups.capacity() * size_of::<usize>())?;
+            group_memory.resize(groups.capacity() * size_of::<usize>());
         }
         check()?;
         let count = max.get().min(rows.len() - position.row);
@@ -503,7 +503,7 @@ pub(crate) fn window_rows<E: From<Error> + From<MemoryLimit>>(
                                 retained[i]=true;
                             }
                         }
-                        state_memory.resize(bytes)?;
+                        state_memory.resize(bytes);
                         if retained.iter().all(|&keep|keep) {append.0[0].start=overlap_end;}
                         group
                     }
@@ -511,7 +511,7 @@ pub(crate) fn window_rows<E: From<Error> + From<MemoryLimit>>(
                         // Reused groups still own their variable-length
                         // payloads. Reset the reservation only on replacement.
                         let group = super::Group::new(&[], &[], &frame.expressions)?;
-                        state_memory.resize(group.bytes())?;
+                        state_memory.resize(group.bytes());
                         group
                     }
                 };

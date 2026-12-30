@@ -167,8 +167,10 @@ tableless child returns NULL for zero rows and raises a cardinality error on
 the second row.
 
 Sort, distinct, grouping, windows, and index probes charge retained state to
-a statement memory budget. Internal execution can override the default
-64 MiB budget. After reaching the memory limit, native sorting can store
+the statement's memory account. As in PostgreSQL, a statement has no hard
+memory limit: `work_mem` (scaled by `hash_mem_multiplier` for hash operators)
+tells sort and hash operators when to spill, and only a failed allocation
+reports `out of memory`. After reaching `work_mem`, native sorting can store
 non-key text and binary payloads in a temporary file. Sorting still keeps its
 comparison keys and row locations in memory. A statement can spill up to
 512 MiB by default. The executor closes the file and releases its memory and

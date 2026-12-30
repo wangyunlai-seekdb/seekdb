@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Translate the executor's actual tuple layout into the planner's memory budget.
+//! Translate the executor's actual tuple layout into the planner's work_mem estimate.
 use catalog_types::{Column, ColumnVisibility};
 use crate::physical_planner::cost;
 pub(super) use crate::physical_planner::cost::{cheap_rescan, heap_pages, index_pages_cost, prefer_unique_loop};
@@ -40,16 +40,17 @@ pub(super) fn prefer_covering(rows: f32, payload: i64, columns: &[Column], keys:
 
 // Keep the planner's work_mem estimate in tuple bytes, as for
 // cost_material in PostgreSQL. Separately check the actual decoded row
-// layout against the executor's share of the statement budget. At run
-// time reservations enforce the latter even with stale statistics.
+// layout against the same work_mem. At run time the executor stops
+// buffering past work_mem even with stale statistics.
 pub(super) fn fits_buffer(rows: f32, payload: i64, slots: usize, work_mem: usize) -> bool {
     use std::mem::size_of;
     use values::ScalarValue;
 
     let inline =
         size_of::<Vec<ScalarValue>>() as f64 + slots as f64 * size_of::<ScalarValue>() as f64;
-    let limit = physical_plan::InnerReuse::buffer_limit(sql_function::DEFAULT_MEMORY_BUDGET_BYTES);
     let rows = f64::from(rows);
+    // PostgreSQL's Materialize node keeps `work_mem` of rows; the planner
+    // only picks it when the estimated inner side fits.
     heap_pages(rows, payload) * cost::PAGE <= work_mem as f64
-        && rows * (inline + payload.max(0) as f64) <= limit as f64
+        && rows * (inline + payload.max(0) as f64) <= work_mem as f64
 }

@@ -272,7 +272,7 @@ impl ProbeState {
                     *draining = true;
                     continue;
                 };
-                held.resize(row_bytes(&row))?;
+                held.resize(row_bytes(&row));
                 let k = key(&row, slots, !build_left)?;
                 *link = k.and_then(|n| chains.first(n));
                 *current = Some((k, row));
@@ -304,7 +304,7 @@ impl ProbeState {
                     batch.push(combine(None, Some(probe)));
                 }
                 *current = None;
-                held.resize(0)?;
+                held.resize(0);
             }
         }
         Ok((!batch.is_empty()).then_some(batch))
@@ -339,7 +339,7 @@ impl Counts {
                 };
                 if !entries.contains_key(&n) && entries.len() == entries.capacity() {
                     entries.try_reserve(1).map_err(|_| MemoryLimit)?;
-                    held.resize(entries.capacity() * 24)?;
+                    held.resize(entries.capacity() * 24);
                 }
                 *entries.entry(n).or_insert(0usize) += 1;
             }

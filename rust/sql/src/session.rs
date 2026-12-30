@@ -1589,7 +1589,7 @@ impl Session {
         self.mode_fixed = true;
         let implicit = self.active.is_none();
         let probe = self.cancellation_probe();
-        let control = self.read_control(&probe).with_sort_target(self.sort_target());
+        let control = self.read_control(&probe);
         let checks = RefCell::new(crate::rows::DeferredChecks::default());
         let mut run = |session: &Session, access: &Access<'_>, mut execution: ReadExecution| {
             let functions = functions::Calls::new(session, access).with_checks(&checks);

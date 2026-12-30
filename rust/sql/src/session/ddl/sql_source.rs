@@ -393,7 +393,7 @@ impl Session {
             if !(context.reserve)(bytes) {
                 return Err(Diagnostic::error(
                     SqlState::OUT_OF_MEMORY,
-                    "query memory limit exceeded",
+                    "out of memory",
                 )
                 .into());
             }

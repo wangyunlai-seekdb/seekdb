@@ -217,8 +217,8 @@ impl<V> Table<V> {
     }
 
     /// Insert a value for the key of the last `lookup` that found nothing.
-    /// Only the statement memory limit can refuse the entry; callers tell
-    /// that case apart from a programming error.
+    /// Only an allocation failure can refuse the entry; callers tell that
+    /// case apart from a programming error.
     pub(super) fn insert_absent(
         &mut self,
         values: V,
