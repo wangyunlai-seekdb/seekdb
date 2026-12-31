@@ -567,36 +567,25 @@ pub(crate) fn power(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
     apply_power(call.view(0)?.to_double()?, call.view(1)?.to_double()?)
 }
 
-pub(crate) fn sha224(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
-    use sha2::Digest;
+fn sha_digest<D: sha2::Digest>(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
     let data = call.view(0)?.as_bytes()?.ok_or(Error::TypeMismatch)?;
-    Ok(ScalarValue::binary(
-        sha2::Sha224::digest(data).as_slice().into(),
-    ))
+    Ok(ScalarValue::binary(D::digest(data).as_slice().into()))
+}
+
+pub(crate) fn sha224(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
+    sha_digest::<sha2::Sha224>(call)
 }
 
 pub(crate) fn sha256(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
-    use sha2::Digest;
-    let data = call.view(0)?.as_bytes()?.ok_or(Error::TypeMismatch)?;
-    Ok(ScalarValue::binary(
-        sha2::Sha256::digest(data).as_slice().into(),
-    ))
+    sha_digest::<sha2::Sha256>(call)
 }
 
 pub(crate) fn sha384(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
-    use sha2::Digest;
-    let data = call.view(0)?.as_bytes()?.ok_or(Error::TypeMismatch)?;
-    Ok(ScalarValue::binary(
-        sha2::Sha384::digest(data).as_slice().into(),
-    ))
+    sha_digest::<sha2::Sha384>(call)
 }
 
 pub(crate) fn sha512(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
-    use sha2::Digest;
-    let data = call.view(0)?.as_bytes()?.ok_or(Error::TypeMismatch)?;
-    Ok(ScalarValue::binary(
-        sha2::Sha512::digest(data).as_slice().into(),
-    ))
+    sha_digest::<sha2::Sha512>(call)
 }
 
 pub(crate) fn get_byte(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
@@ -730,84 +719,30 @@ pub(crate) fn json_extract_path_text(call: &FunctionCall<'_>) -> Result<ScalarVa
     json_path(call, true)
 }
 
-pub(crate) fn json_object_field(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
+fn json_subscript(call: &FunctionCall<'_>, as_text: bool, jsonb: bool) -> Result<ScalarValue, Error> {
     json_field(
         call.value(0)?,
         call.value(1)?,
         call.argument_type(1)?.oid(),
-        false,
-        false,
+        as_text,
+        jsonb,
     )
 }
 
-pub(crate) fn json_object_field_text(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
-    json_field(
-        call.value(0)?,
-        call.value(1)?,
-        call.argument_type(1)?.oid(),
-        true,
-        false,
-    )
+pub(crate) fn json_extract(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
+    json_subscript(call, false, false)
 }
 
-pub(crate) fn json_array_element(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
-    json_field(
-        call.value(0)?,
-        call.value(1)?,
-        call.argument_type(1)?.oid(),
-        false,
-        false,
-    )
+pub(crate) fn json_extract_text(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
+    json_subscript(call, true, false)
 }
 
-pub(crate) fn json_array_element_text(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
-    json_field(
-        call.value(0)?,
-        call.value(1)?,
-        call.argument_type(1)?.oid(),
-        true,
-        false,
-    )
+pub(crate) fn jsonb_extract(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
+    json_subscript(call, false, true)
 }
 
-pub(crate) fn jsonb_object_field(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
-    json_field(
-        call.value(0)?,
-        call.value(1)?,
-        call.argument_type(1)?.oid(),
-        false,
-        true,
-    )
-}
-
-pub(crate) fn jsonb_object_field_text(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
-    json_field(
-        call.value(0)?,
-        call.value(1)?,
-        call.argument_type(1)?.oid(),
-        true,
-        true,
-    )
-}
-
-pub(crate) fn jsonb_array_element(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
-    json_field(
-        call.value(0)?,
-        call.value(1)?,
-        call.argument_type(1)?.oid(),
-        false,
-        true,
-    )
-}
-
-pub(crate) fn jsonb_array_element_text(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
-    json_field(
-        call.value(0)?,
-        call.value(1)?,
-        call.argument_type(1)?.oid(),
-        true,
-        true,
-    )
+pub(crate) fn jsonb_extract_text(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {
+    json_subscript(call, true, true)
 }
 
 pub(crate) fn jsonb_cmp(call: &FunctionCall<'_>) -> Result<ScalarValue, Error> {

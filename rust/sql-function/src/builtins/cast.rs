@@ -598,6 +598,10 @@ pub fn convert_value(
     convert_representation(Some(context), value, source_type, source, result)
 }
 
+fn is_u32_identifier(oid: Oid) -> bool {
+    oid.is_reg_type() || matches!(oid, Oid::OID | Oid::XID | Oid::CID)
+}
+
 fn convert_representation(
     context: Option<&FunctionContext<'_>>,
     value: ScalarValue,
@@ -1108,19 +1112,7 @@ fn convert_representation(
                     ScalarValueView::signed_with_type(&bigint, signed)?
                 }
                 ScalarValueView::Signed { value: n, .. }
-                    if matches!(
-                        source,
-                        Oid::OID
-                            | Oid::REGPROC
-                            | Oid::REGPROCEDURE
-                            | Oid::REGOPERATOR | Oid::REGOPER | Oid::REGCOLLATION | Oid::REGDATABASE | Oid::REGDICTIONARY
-                            | Oid::REGTYPE
-                            | Oid::REGCLASS
-                            | Oid::REGROLE
-                            | Oid::REGNAMESPACE | Oid::REGCONFIG
-                            | Oid::XID
-                            | Oid::CID
-                    ) && target == Oid::INT4 =>
+                    if is_u32_identifier(source) && target == Oid::INT4 =>
                 {
                     ScalarValueView::signed_with_type(&bigint, n as i32 as i64)?
                 }
@@ -1145,16 +1137,7 @@ fn convert_representation(
             };
             cast_integer(integer, v, OverflowPolicy::Error)
         }
-        Oid::OID
-        | Oid::REGPROC
-        | Oid::REGPROCEDURE
-        | Oid::REGOPERATOR | Oid::REGOPER | Oid::REGCOLLATION | Oid::REGDATABASE | Oid::REGDICTIONARY
-        | Oid::REGTYPE
-        | Oid::REGCLASS
-        | Oid::REGROLE
-        | Oid::REGNAMESPACE | Oid::REGCONFIG
-        | Oid::XID
-        | Oid::CID => {
+        _ if is_u32_identifier(target) => {
             if let ScalarValueView::Signed { value: n, .. } = view {
                 if target == Oid::OID && source == Oid::INT8 && u32::try_from(n).is_err() {
                     return Err(range_error("OID"));
