@@ -27,6 +27,9 @@ pub(crate) struct Writer<'a> {
     pub(crate) can_rebind: bool,
     pub details: crate::diagnostic::RowDetails,
     pub(crate) session: &'a crate::Session,
+    /// The statement's execution budget: `work_mem`, the temporary-file
+    /// store and `temp_file_limit`, as the executor sees them.
+    pub(crate) memory: executor::MemoryBudget,
     pub(crate) trigger_checks: super::DeferredChecks,
     pub date_style: sql_types::postgres::DateStyle,
     pub sequences: &'a std::cell::RefCell<catalog::SequenceSession>,
@@ -223,6 +226,7 @@ impl Writer<'_> {
             with_start: self.with_start,
             can_rebind: self.can_rebind,
             session: self.session,
+            memory: self.memory.clone(),
             trigger_checks: Default::default(),
             notice: self.notice,
             details: Default::default(),
@@ -234,7 +238,7 @@ impl Writer<'_> {
             statement: self.statement,
             references: Default::default(),
             after_rows: Vec::new(),
-            transitions: Default::default(),
+            transitions: crate::session::trigger::TransitionTables::new(&self.memory),
             merge: false,
             returned: None, return_old_xmin: false, return_xids: false, return_images: false,
             snapshot: self.snapshot,
@@ -468,7 +472,7 @@ impl StatementRows<'_, '_> {
         let image = storage.parent_values(row)?;
         let written = WrittenRow { image: &image, key: &physical_key, replaces_own: false };
         self.writer.references.record(self.writer.resolver, self.writer.snapshot, target, storage, false, None, Some(written))?;
-        let captured = self.writer.transitions.capture(catalog::TriggerEvent::Insert, None, Some(&image), &self.writer.session.memory)?;
+        let captured = self.writer.transitions.capture(catalog::TriggerEvent::Insert, None, Some(&image))?;
         self.writer.queue_after_row(storage, catalog::TriggerEvent::Insert, None, Some(row), &[], captured)?;
         if let Some(rows) = &mut self.writer.returned {
             if target.is_partitioned() && self.writer.return_xids {
@@ -726,7 +730,7 @@ impl StatementWriter for StatementRows<'_, '_> {
             self.writer.rows.delete(storage.leaf()?, &values)
                 .map_err(|e| crate::diagnostic::write_failure(&self.writer.details, self.writer.date_style, e, storage, &values))?;
         }
-        let captured = self.writer.transitions.capture(catalog::TriggerEvent::Delete, Some(row), None, &self.writer.session.memory)?;
+        let captured = self.writer.transitions.capture(catalog::TriggerEvent::Delete, Some(row), None)?;
         self.writer.queue_after_row(storage, catalog::TriggerEvent::Delete, Some(&values), None, &[], captured)?;
         if let Some(rows) = &mut self.writer.returned {
             let mut values = row.to_vec();
@@ -883,7 +887,7 @@ impl StatementWriter for StatementRows<'_, '_> {
         let written = WrittenRow { image: &image, key: &physical_key, replaces_own };
         self.writer.references.record(self.writer.resolver, self.writer.snapshot, storage, dest, moved, Some(old), Some(written))?;
         self.check_view(dest, after)?;
-        let captured = self.writer.transitions.capture(catalog::TriggerEvent::Update, Some(old), Some(&image), &self.writer.session.memory)?;
+        let captured = self.writer.transitions.capture(catalog::TriggerEvent::Update, Some(old), Some(&image))?;
         if moved {
             self.writer.queue_after_row(dest, catalog::TriggerEvent::Insert, None, Some(after), &[], captured)?;
         } else {

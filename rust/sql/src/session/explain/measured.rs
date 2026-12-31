@@ -134,32 +134,24 @@ impl<'a> Analysis<'a> {
         access: &Access<'_>,
         plan: &ReadPlan,
         metrics: &PlanMetrics,
-        materialize: bool,
+        mut deliver: impl FnMut(Vec<Vec<ScalarValue>>) -> error::Result<()>,
         mode: Mode,
-    ) -> error::Result<(Vec<Vec<ScalarValue>>, Option<(usize, u64)>)> {
+    ) -> error::Result<Option<(usize, u64)>> {
         let checks = Default::default();
         let functions = functions::Calls::new(self.session, access).with_checks(&checks);
-        let mut rows = Vec::new();
-        let mut retained = 0;
         let control = self.control.with_metrics(metrics);
         let mut delivered = 0;
         let execution = Summary::start(&self.summary);
         let start = engine::thread_block_reads();
         let worker_reads = functions.run_read(plan, self.values, control, mode, |batch| {
             delivered += batch.len() as u64;
-            if materialize {
-                control.account_rows(&mut retained, &batch)?;
-                rows.extend(batch);
-            }
+            deliver(batch)?;
             Ok(())
         })?;
         Summary::executed(&mut self.summary, execution);
         self.reads += engine::thread_block_reads().wrapping_sub(start) + worker_reads.unwrap_or(0);
         self.pending.append(checks.into_inner());
-        Ok((
-            rows,
-            matches!(mode, Mode::SingleCopy).then_some((usize::from(worker_reads.is_some()), delivered)),
-        ))
+        Ok(matches!(mode, Mode::SingleCopy).then_some((usize::from(worker_reads.is_some()), delivered)))
     }
 }
 
@@ -454,7 +446,7 @@ impl physical::Origins {
         let mut gather = None;
         if let Some(run) = analysis {
             let metrics = PlanMetrics::with_timing(run.options.timing);
-            gather = run.run(access, plan, &metrics, false, mode)?.1;
+            gather = run.run(access, plan, &metrics, |_| Ok(()), mode)?;
             description.attach(&metrics);
         }
         Ok(description.finish_read(mode, gather, false))
@@ -487,15 +479,37 @@ impl Reader<'_, '_, '_, '_> {
         retain: bool,
         skip: bool,
     ) -> error::Result<(physical::Plan, QueryRows)> {
+        let mut rows = Vec::new();
+        let (plan, columns) = self.part_into(scope, query, retain, skip, &mut |_, batch| {
+            rows.extend(batch);
+            Ok(())
+        })?;
+        Ok((plan, (columns, rows)))
+    }
+
+    /// Plan and run one part as `part` does, handing the rows it produces
+    /// to `sink` batch by batch instead of collecting them.
+    fn part_into(
+        &mut self,
+        scope: &Access<'_>,
+        query: crate::QuerySource<'_>,
+        retain: bool,
+        skip: bool,
+        sink: &mut cte::RowSink<'_>,
+    ) -> error::Result<(physical::Plan, Vec<crate::SelectColumn>)> {
         if query.node.as_query().is_none() {
-            return cte::observed_write(
+            let (plan, (columns, rows)) = cte::observed_write(
                 scope,
                 query,
                 self.types,
                 self.verbose,
                 self.analysis.as_deref_mut(),
                 self.writes.as_mut(),
-            );
+            )?;
+            if !rows.is_empty() {
+                sink(&crate::rows::CommonRows::layout(&columns), rows)?;
+            }
+            return Ok((plan, columns));
         }
         let values = self
             .analysis
@@ -511,23 +525,26 @@ impl Reader<'_, '_, '_, '_> {
             .ok_or_else(sql_error::unsupported)?;
         let mode = Mode::for_plan(scope, &plan);
         let mut gather = None;
-        let mut rows = Vec::new();
         if let Some(run) = self.analysis.as_deref_mut() {
             let metrics = PlanMetrics::with_timing(run.options.timing);
             if !skip {
-                (rows, gather) = run.run(scope, &plan, &metrics, retain, mode)?;
+                let layout = crate::rows::CommonRows::layout(plan.columns());
+                let mut retained = 0;
+                let control = run.control;
+                gather = run.run(scope, &plan, &metrics, |batch| {
+                    if retain {
+                        control.account_rows(&mut retained, &batch)?;
+                    }
+                    sink(&layout, batch)
+                }, mode)?;
             }
             description.attach(&metrics);
         }
         // Only a materialized definition exports its tuple descriptor.
-        let columns = if retain {
-            plan.columns().to_vec()
-        } else {
-            Vec::new()
-        };
+        let columns = if retain { plan.columns().to_vec() } else { Vec::new() };
         Ok((
             description.finish_read(mode, gather, skip && self.analysis.is_some()),
-            (columns, rows),
+            columns,
         ))
     }
 
@@ -575,6 +592,20 @@ impl cte::Visitor for Reader<'_, '_, '_, '_> {
         let (plan, rows) = self.part(scope, query, true, false)?;
         self.register(owner, plan)?;
         Ok(rows)
+    }
+
+    /// ANALYZE materializes each definition like execution does; the rows
+    /// stream into the buffer as the plan produces them.
+    fn read_into(
+        &mut self,
+        scope: &Access<'_>,
+        query: crate::QuerySource<'_>,
+        owner: Definition<'_>,
+        sink: &mut cte::RowSink<'_>,
+    ) -> error::Result<Vec<crate::SelectColumn>> {
+        let (plan, columns) = self.part_into(scope, query, true, false, sink)?;
+        self.register(owner, plan)?;
+        Ok(columns)
     }
 
     fn skipped(
@@ -646,6 +677,17 @@ pub(in crate::session) fn definitions(
     Ok((common, reader.scopes.pop().unwrap_or_default().definitions))
 }
 
+/// Report each top-level definition's storage on its plan: the memory its
+/// rows retained or the file they moved to, and the temporary-file I/O of
+/// both writing and reading it. Called once the body has consumed the
+/// definitions, so the counters are final.
+fn report_buffers(common: &[crate::rows::CommonRows], definitions: &mut [(String, physical::Plan)]) {
+    for (name, plan) in definitions {
+        let Some(rows) = common.iter().find(|rows| rows.name == name.as_bytes()) else { continue };
+        plan.report_buffer(rows.rows.memory_bytes(), rows.rows.disk_bytes(), rows.rows.stats());
+    }
+}
+
 pub(in crate::session) fn read(
     access: &Access<'_>,
     source: crate::QuerySource<'_>,
@@ -661,7 +703,7 @@ pub(in crate::session) fn read(
         return super::super::write::commands::describe(access, source, types, verbose, None);
     }
     let mut analysis = analysis;
-    let (common, inputs) = if source.node.requires_cte_materialization() {
+    let (common, mut inputs) = if source.node.requires_cte_materialization() {
         definitions(
             access,
             source,
@@ -695,6 +737,9 @@ pub(in crate::session) fn read(
         false,
         false,
     )?;
+    if reader.analysis.is_some() {
+        report_buffers(&common, &mut inputs);
+    }
     Ok(main.with_definitions(inputs))
 }
 

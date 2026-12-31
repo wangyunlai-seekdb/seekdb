@@ -1097,6 +1097,19 @@ struct Step {
     hash_agg: Option<executor::HashAggStats>,
     // Temporary-file I/O of this node, for the BUFFERS line.
     temp: Option<executor::SpillStats>,
+    // Storage of the materialized definition this node is the plan of: a
+    // top-level CTE under ANALYZE, as PostgreSQL reports a tuplestore.
+    // Nested definitions join their parent's plan after their rows are
+    // gone and show nothing.
+    buffer: Option<BufferReport>,
+}
+
+/// Where the rows of a materialized definition ended up, and the
+/// temporary-file I/O of writing and reading them once they spilled.
+pub(in crate::session::explain) struct BufferReport {
+    memory_bytes: usize,
+    disk_bytes: u64,
+    temp: Option<executor::SpillStats>,
 }
 
 pub(in crate::session) struct Plan {
@@ -1173,6 +1186,7 @@ impl Plan {
             fallbacks: 0,
             hash_agg: None,
             temp: None,
+            buffer: None,
         });
         id
     }
@@ -1229,6 +1243,26 @@ impl Plan {
             runtime,
         );
         plan
+    }
+
+    /// Report the storage of the materialized definition this plan is the
+    /// body of: the memory its rows retained, or the file they moved to.
+    pub(in crate::session) fn report_buffer(
+        &mut self,
+        memory_bytes: usize,
+        disk_bytes: u64,
+        temp: executor::SpillStats,
+    ) {
+        // Steps are in postorder: the root, the node the subplan name
+        // goes on, is the last one. The operator's own temp I/O, if any,
+        // stays on `temp`; the buffer's is reported beside its storage.
+        if let Some(root) = self.steps.last_mut() {
+            root.buffer = Some(BufferReport {
+                memory_bytes,
+                disk_bytes,
+                temp: temp.spilled.then_some(temp),
+            });
+        }
     }
 
     pub(in crate::session) fn with_definitions(self, definitions: Vec<(String, Self)>) -> Self {
@@ -1822,6 +1856,7 @@ impl<'a> Description<'a> {
             fallbacks: 0,
             hash_agg: None,
             temp: None,
+            buffer: None,
         });
         if let Some(child) = forward {
             self.forward_output(id, child);

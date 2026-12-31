@@ -33,8 +33,12 @@ use std::ops::{RangeInclusive, Bound::{Excluded, Included, Unbounded}};
 pub(crate) enum BaseRead {
     Stored { table: Relation, reads: Vec<(usize, TabletRead)>, extended: Option<RowLayout> },
     Virtual { layout: RowLayout, source: VirtualSource, oid: Oid, replay: CatalogReplay },
-    Transition { layout: RowLayout, rows: std::sync::Arc<VirtualRows> },
+    Transition { layout: RowLayout, rows: std::sync::Arc<executor::SpillBuffer> },
 }
+
+/// Rows one pull takes from a materialized definition's buffer, the batch
+/// size its execution pushes.
+const COMMON_ROWS_PER_PULL: usize = 64;
 
 impl VirtualSource {
     // Opt in only views derived from the bound catalog snapshot. Sequences,
@@ -167,7 +171,7 @@ impl Access<'_> {
         if let Some(slot) = version.common_slot() {
             let entry = self.common.iter().chain(self.transition_tables).nth(slot).ok_or_else(sql_error::invalid_row)?;
             return Ok(BaseRead::Transition {
-                layout: RowLayout::new(entry.columns.iter().map(|column| column.descriptor.clone()).collect()),
+                layout: entry.rows.layout().clone(),
                 rows: entry.rows.clone(),
             });
         }
@@ -546,7 +550,7 @@ impl executor::ResumableReader for Access<'_> {
             BaseRead::Virtual { source, oid, .. } if matches!(bounds, ScanBounds::Full) =>
                 Ok(Box::new(self.virtual_rows(source, oid)?.into_iter().map(Ok))),
             BaseRead::Transition { rows, .. } if matches!(bounds, ScanBounds::Full) =>
-                Ok(Box::new((0..rows.len()).map(move |i| Ok(rows[i].clone())))),
+                Ok(Box::new(executor::SpillRows::new(rows.clone()).map(|row| row.map_err(error::Error::from)))),
             BaseRead::Virtual { .. } | BaseRead::Transition { .. } => Err(sql_error::unsupported()),
             BaseRead::Stored { table, reads, extended } => {
                 let streams = reads.into_iter().map(|(index, read)| {
@@ -624,6 +628,9 @@ pub(crate) enum QueryCursor<'a> {
     Measured(Box<MeasuredCursor<'a>>),
     Virtual { layout: &'a RowLayout, rows: std::vec::IntoIter<Vec<ScalarValue>> },
     Catalog(&'a RowLayout, std::slice::Iter<'a, Vec<ScalarValue>>),
+    /// A materialized CTE or transition table, read in batches from a
+    /// buffer that may have spilled to a temporary file.
+    Buffer { layout: &'a RowLayout, cursor: executor::SpillCursor<'a>, rows: std::vec::IntoIter<Vec<ScalarValue>> },
 }
 
 /// A scan can expose the physical leaf identity without extending the
@@ -712,6 +719,20 @@ impl Cursor for QueryCursor<'_> {
             }),
             Self::Catalog(layout, rows) => (*layout, rows.next().cloned()),
             Self::Virtual { layout, rows } => (*layout, rows.next()),
+            Self::Buffer { layout, cursor, rows } => {
+                // The cursor contract is one row per advance; the batch
+                // underneath keeps the file reads and decodes amortized.
+                let row = loop {
+                    if let Some(row) = rows.next() {
+                        break Some(row);
+                    }
+                    match cursor.next_batch(COMMON_ROWS_PER_PULL).map_err(error::Error::from)? {
+                        Some(batch) => *rows = batch.into_iter(),
+                        None => break None,
+                    }
+                };
+                (*layout, row)
+            }
         };
         row.map(|row| values::Row::new(layout, row)
             .map(|data| ScanRow { data, origin: None })
@@ -847,7 +868,7 @@ impl ScanReader for Access<'_> {
             BaseRead::Virtual { layout, source, oid, replay } if matches!(selection, ScanBounds::Full) =>
                 replay.open(layout, *source, || self.virtual_rows(*source, *oid)),
             BaseRead::Transition { layout, rows } if matches!(selection, ScanBounds::Full) =>
-                Ok(QueryCursor::Catalog(layout, rows.iter())),
+                Ok(QueryCursor::Buffer { layout, cursor: rows.cursor(), rows: Vec::new().into_iter() }),
             _ => Err(sql_error::unsupported()),
         }
     }

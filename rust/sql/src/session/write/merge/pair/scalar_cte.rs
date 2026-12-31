@@ -221,9 +221,12 @@ impl Probe {
             .get(self.slot)
             .ok_or_else(sql_error::invalid_row)?
             .rows;
-        let mut cursor = rows.iter();
+        // One cursor for this probe; the buffer may be on disk.
+        let mut cursor = executor::SpillRows::new(rows.clone());
+        let mut visited = 0u64;
         while self.limit != Some(0) && !(self.limit == Some(1) && result.is_some()) {
-            let Some(row) = cursor.next() else { break };
+            let Some(row) = cursor.next().transpose()? else { break };
+            visited += 1;
             control.check()?;
             let input = values::Row::from_values([row.as_slice(), target].concat());
             if physical_expr::matches_filter(&self.predicates, &input, params, eval)? {
@@ -240,7 +243,7 @@ impl Probe {
             let produced = u64::from(result.is_some());
             stats.calls += 1;
             stats.rows += produced;
-            stats.removed += (rows.len() - cursor.len()) as u64 - produced;
+            stats.removed += visited - produced;
         }
         let value = result.unwrap_or(ScalarValue::NULL);
         if !self.correlated {

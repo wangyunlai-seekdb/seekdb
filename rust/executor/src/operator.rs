@@ -25,6 +25,7 @@ mod sort;
 mod memory;
 mod spill;
 pub use spill::SpillStats;
+pub use spill::buffer::{SpillBuffer, SpillCursor, SpillRows};
 pub use groups::HashAggStats;
 pub use memory::{MemoryBudget, MemoryLimit, Reservation};
 pub use query::{execute, QueryBatches, RowBatch, QueryExecution, ResumableReader, OwnedScan, ScanRows};

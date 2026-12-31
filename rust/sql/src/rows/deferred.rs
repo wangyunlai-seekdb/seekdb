@@ -171,7 +171,7 @@ impl ConstraintEvents {
     ) -> error::Result<()> {
         use std::collections::btree_map::Entry;
         let mut targets = BTreeMap::new();
-        let transitions = crate::session::trigger::TransitionTables::default();
+        let transitions = crate::session::trigger::TransitionTables::new(&session.memory.for_execution(*control));
         let mut references = ReferenceBatch::default();
         for (_, event) in round {
             let relation = event.relation;

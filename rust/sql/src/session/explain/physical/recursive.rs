@@ -445,6 +445,7 @@ impl Iterations {
             fallbacks: 0,
             hash_agg: None,
             temp: None,
+            buffer: None,
         });
         Some(Plan { steps, buffers: false, io_timing: false })
     }
