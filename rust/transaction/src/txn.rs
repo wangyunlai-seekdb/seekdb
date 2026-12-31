@@ -3866,10 +3866,7 @@ impl Engine {
         let operation = self.lock_active_operation(tx)?;
         let mut state = self.reader.state.write().unwrap();
         state.running()?;
-        let entry = &state.transactions[&tx.id];
-        if entry.outcome() != Outcome::Active {
-            return Err(Error::Finished);
-        }
+        let entry = state.transactions.require_active(tx.id)?;
         let read = entry.read_state();
         let tightening = isolation == tx.isolation && read_only && !tx.is_read_only();
         if tightening {
@@ -3976,10 +3973,7 @@ impl Engine {
 
     fn pin_transaction_snapshot(&self, state: &State, tx: &Transaction) -> Result<()> {
         if tx.isolation != Isolation::ReadCommitted {
-            let entry = &state.transactions[&tx.id];
-            if entry.outcome() != Outcome::Active {
-                return Err(Error::Finished);
-            }
+            let entry = state.transactions.require_active(tx.id)?;
             entry.read_state().reservation.get_or_insert_with(|| {
                 if let Some(serial) = &entry.workspace().serial {
                     serial.pin();
@@ -4123,9 +4117,7 @@ impl Engine {
     ) -> Result<Option<LockRelease>> {
         self.watch_row_blocker(tx, |state| {
             state.running()?;
-            if state.transactions[&tx.id].outcome() != Outcome::Active {
-                return Err(Error::Finished);
-            }
+            state.transactions.require_active(tx.id)?;
             Ok(state.write_blocker(tx.id, tablet, keys, RowLockMode::Update))
         })
     }
@@ -4142,9 +4134,7 @@ impl Engine {
         let target = target.into();
         self.watch_row_blocker(tx, |state| {
             state.running()?;
-            if state.transactions[&tx.id].outcome() != Outcome::Active {
-                return Err(Error::Finished);
-            }
+            state.transactions.require_active(tx.id)?;
             self.validate_statement(state, tx.id, statement)?;
             let holder = state.write_blocker(tx.id, target.tablet, keys, RowLockMode::NoKeyUpdate);
             if holder.is_none() {
@@ -4238,8 +4228,7 @@ impl Engine {
         loop {
             let state = self.reader.state.read().unwrap();
             state.running()?;
-            let entry = &state.transactions[&tx.id];
-            if entry.outcome() != Outcome::Active { return Err(Error::Finished); }
+            let entry = state.transactions.require_active(tx.id)?;
             self.validate_statement(&state, tx.id, statement)?;
             self.wal.check_local_append_enabled().map_err(Error::Wal)?;
             state.check_write_admission(tx, target)?;
@@ -4350,10 +4339,7 @@ impl Engine {
         let (part, first, through, statement_version, buffered) = {
             let state = initial;
             state.running()?;
-            let entry = &state.transactions[&tx.id];
-            if entry.outcome() != Outcome::Active {
-                return Err(Error::Finished);
-            }
+            let entry = state.transactions.require_active(tx.id)?;
             self.validate_statement(&state, tx.id, statement)?;
             let statement_version = matches!(mode, WriteMode::Write).then(|| statement.snapshot.version());
             let writer = entry.workspace().writer.lock().unwrap();
@@ -4837,9 +4823,7 @@ impl Engine {
         held_owner: Option<ObjectLockOwner>,
     ) -> Result<()> {
         state.running()?;
-        if state.transactions[&id].outcome() != Outcome::Active {
-            return Err(Error::Finished);
-        }
+        state.transactions.require_active(id)?;
         for &(object, mode) in locks {
             state.check_live_object_locks(id, object, mode)?;
             let conflicts = |lock: &ObjectLock| lock.object == object && !mode.compatible(lock.mode);
@@ -4908,9 +4892,7 @@ impl Engine {
         let _operation = self.lock_active_operation(tx)?;
         let mut state = self.reader.state.write().unwrap();
         state.running()?;
-        if state.transactions[&tx.id].outcome() != Outcome::Active {
-            return Err(Error::Finished);
-        }
+        state.transactions.require_active(tx.id)?;
         self.wal.check_local_append_enabled().map_err(Error::Wal)?;
         for &tablet in tablets {
             state.check_tablet_write_reservable(tx.id, tablet, false, false)?;

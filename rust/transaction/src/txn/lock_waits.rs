@@ -440,9 +440,7 @@ impl Engine {
                 let _operation = self.lock_active_operation(tx)?;
                 let mut state = self.reader.state.write().unwrap();
                 state.running()?;
-                if state.transactions[&tx.id].outcome() != Outcome::Active {
-                    return Err(Error::Finished);
-                }
+                state.transactions.require_active(tx.id)?;
                 self.wal.check_local_append_enabled().map_err(Error::Wal)?;
                 match Self::acquire_schema_lock(&mut state, tx.id, resource, mode) {
                     Err(Error::Outcome(TxFailure::Conflict)) if !timeout.is_zero() => {
@@ -632,10 +630,7 @@ impl Engine {
         self.check_deadline_locked(tx)?;
         let state = self.reader.state.read().unwrap();
         state.running()?;
-        let entry = &state.transactions[&tx.id];
-        if entry.outcome() != Outcome::Active {
-            return Err(Error::Finished);
-        }
+        let entry = state.transactions.require_active(tx.id)?;
         let slot = &entry.workspace().first_relation;
         let held = slot.load(Ordering::Acquire);
         if held == object.id.get() {

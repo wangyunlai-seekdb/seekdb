@@ -166,10 +166,7 @@ impl Engine {
         let _operation = self.lock_active_operation(tx)?;
         let state = self.reader.state.read().unwrap();
         state.running()?;
-        let entry = &state.transactions[&tx.id];
-        if entry.outcome() != Outcome::Active {
-            return Err(Error::Finished);
-        }
+        let entry = state.transactions.require_active(tx.id)?;
         let live_rows = entry.current_sequence() != 0
             && entry
                 .visibility
@@ -216,10 +213,7 @@ impl Engine {
         operation.require_serial()?;
         let state = self.reader.state.read().unwrap();
         state.running()?;
-        let entry = &state.transactions[&tx.id];
-        if entry.outcome() != Outcome::Active {
-            return Err(Error::Finished);
-        }
+        let entry = state.transactions.require_active(tx.id)?;
         entry
             .read_state()
             .savepoints
@@ -235,10 +229,7 @@ impl Engine {
         let _operation = self.lock_active_operation(tx)?;
         let state = self.reader.state.read().unwrap();
         state.running()?;
-        let entry = &state.transactions[&tx.id];
-        if entry.outcome() != Outcome::Active {
-            return Err(Error::Finished);
-        }
+        let entry = state.transactions.require_active(tx.id)?;
         let mut read = entry.read_state();
         let points = read.savepoints.get_or_insert_with(Default::default);
         let index = points.view_clock.checked_add(1).ok_or(Error::Exhausted)?;
@@ -261,10 +252,7 @@ impl Engine {
         let _operation = self.lock_active_operation(tx)?;
         let state = self.reader.state.read().unwrap();
         state.running()?;
-        let entry = &state.transactions[&tx.id];
-        if entry.outcome() != Outcome::Active {
-            return Err(Error::Finished);
-        }
+        let entry = state.transactions.require_active(tx.id)?;
         let mut read = entry.read_state();
         let points = read
             .savepoints
@@ -317,10 +305,7 @@ impl Engine {
         let index = {
             let state = self.reader.state.read().unwrap();
             state.running()?;
-            let entry = &state.transactions[&tx.id];
-            if entry.outcome() != Outcome::Active {
-                return Err(Error::Finished);
-            }
+            let entry = state.transactions.require_active(tx.id)?;
             let read = entry.read_state();
             read.savepoints
                 .as_deref()
@@ -337,10 +322,7 @@ impl Engine {
         let _operation = self.lock_active_operation(tx)?;
         let state = self.reader.state.read().unwrap();
         state.running()?;
-        let entry = &state.transactions[&tx.id];
-        if entry.outcome() != Outcome::Active {
-            return Err(Error::Finished);
-        }
+        let entry = state.transactions.require_active(tx.id)?;
         let mut read = entry.read_state();
         let points = read
             .savepoints
@@ -361,10 +343,7 @@ impl Engine {
         tx: &Transaction,
         named: Option<(&[u8], TxId)>,
     ) -> Result<Savepoint> {
-        let entry = &state.transactions[&tx.id];
-        if entry.outcome() != Outcome::Active {
-            return Err(Error::Finished);
-        }
+        let entry = state.transactions.require_active(tx.id)?;
         let mut read = entry.read_state();
         let points = read.savepoints.get_or_insert_with(Default::default);
         let index = points.view_clock.checked_add(1).ok_or(Error::Exhausted)?;
@@ -425,10 +404,7 @@ impl Engine {
         ) = {
             let state = self.reader.state.read().unwrap();
             state.running()?;
-            let entry = &state.transactions[&tx.id];
-            if entry.outcome() != Outcome::Active {
-                return Err(Error::Finished);
-            }
+            let entry = state.transactions.require_active(tx.id)?;
             let read = entry.read_state();
             let point = read
                 .savepoints

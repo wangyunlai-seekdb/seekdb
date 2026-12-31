@@ -242,10 +242,7 @@ impl Engine {
                 let _operation = self.lock_active_operation(tx)?;
                 let mut state = self.reader.state.write().unwrap();
                 state.running()?;
-                let entry = &state.transactions[&tx.id];
-                if entry.outcome() != Outcome::Active {
-                    return Err(Error::Finished);
-                }
+                let entry = state.transactions.require_active(tx.id)?;
                 if queued && start.elapsed() >= timeout {
                     return Err(expired);
                 }

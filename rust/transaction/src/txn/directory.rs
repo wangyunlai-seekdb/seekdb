@@ -14,7 +14,7 @@
 
 use std::{collections::BTreeMap, num::NonZeroU64, ops::Index, sync::{OnceLock, atomic::Ordering}};
 
-use super::{Outcome, TxEntry, TxId};
+use super::{Error, Outcome, Result, TxEntry, TxId};
 
 // Keep the original allocations intact until the caller releases the directory lock.
 type RetiredEntries = Vec<Box<TxEntry>>;
@@ -115,6 +115,14 @@ impl TransactionDirectory {
     pub(crate) fn get(&self, id: &TxId) -> Option<&TxEntry> {
         self.admissions.index(*id).and_then(|i| self.admissions.slots[i].1.get().map(Box::as_ref))
             .or_else(|| self.active.get(id).or_else(|| self.decided.get(id)).map(Box::as_ref))
+    }
+
+    pub(super) fn require_active(&self, id: TxId) -> Result<&TxEntry> {
+        let entry = &self[&id];
+        if entry.outcome() != Outcome::Active {
+            return Err(Error::Finished);
+        }
+        Ok(entry)
     }
 
     pub(crate) fn get_mut(&mut self, id: &TxId) -> Option<&mut TxEntry> {

@@ -15,7 +15,7 @@
 //! Only the committed read frontier is transferable. The importing
 //! transaction always supplies its own locks, visibility and write sequence.
 
-use super::{Arc, Engine, Error, Isolation, Outcome, Result, Snapshot, SnapshotReservation, Transaction, TxId};
+use super::{Arc, Engine, Error, Isolation, Result, Snapshot, SnapshotReservation, Transaction, TxId};
 
 pub(super) struct Export {
     pin: Arc<SnapshotReservation>,
@@ -63,8 +63,7 @@ impl Engine {
         // Clone the reservation before allowing the exporter to finish.
         let state = self.reader.state.read().unwrap();
         state.running()?;
-        let entry = &state.transactions[&tx.id];
-        if entry.outcome() != Outcome::Active { return Err(Error::Finished); }
+        let entry = state.transactions.require_active(tx.id)?;
         let mut read = entry.read_state();
         if read.reservation.is_some() || entry.current_sequence() != 0 || tx.id_is_exposed()
             || tx.isolation == Isolation::ReadCommitted {

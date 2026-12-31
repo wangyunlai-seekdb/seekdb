@@ -23,7 +23,7 @@ use std::{
 };
 
 use super::{
-    Engine, Error, InsertBase, LockRelease, Mutation, Outcome, OwnWrites, Result, BranchGrants, RowLockMode, Savepoint,
+    Engine, Error, InsertBase, LockRelease, Mutation, OwnWrites, Result, BranchGrants, RowLockMode, Savepoint,
     Snapshot, Statement, TabletId, Transaction, TransactionOperation, WriteMode, WriteTarget,
     log::{self, Event, UndoRange},
 };
@@ -536,10 +536,7 @@ impl Engine {
         let mut part = {
             let state = self.reader.state.read().unwrap();
             state.running()?;
-            let entry = &state.transactions[&tx.id];
-            if entry.outcome() != Outcome::Active {
-                return Err(Error::Finished);
-            }
+            let entry = state.transactions.require_active(tx.id)?;
             entry.part
         };
         for ranges in point.redo.chunks(log::max_branch_undo_ranges(self.wal.max_log_body_size())) {
