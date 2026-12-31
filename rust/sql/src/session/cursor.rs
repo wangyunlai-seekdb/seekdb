@@ -739,6 +739,13 @@ impl Session {
     }
 
     fn declare_cursor(&mut self, node: &Node, source: &[u8], scroll: Option<bool>) -> error::Result<Cursor> {
+        // The same WITH policy as a direct statement: NOT MATERIALIZED
+        // copies, side effects materialized.
+        let rewritten = self.read_cte_policy(
+            crate::QuerySource { node, source, settings: self.compile_settings() },
+            super::Parameters::Simple,
+        )?;
+        let node: &Node = rewritten.as_ref().unwrap_or(node);
         let locking = node.contains_query_lock();
         let tracked = if locking { None } else { Self::track_heap(&self.read_access()?, node) };
         let mut lock_scan = None;

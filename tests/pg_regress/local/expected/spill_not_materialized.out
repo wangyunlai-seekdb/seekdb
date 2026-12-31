@@ -1,0 +1,165 @@
+-- PostgreSQL 12+: a WITH definition declared NOT MATERIALIZED is evaluated
+-- at every reference, however many there are and whatever it computes;
+-- MATERIALIZED, or several references without the keyword, evaluate it once.
+\pset format unaligned
+\pset pager off
+\encoding UTF8
+-- (a) Two references, two evaluations: the random values differ.
+WITH x AS NOT MATERIALIZED (SELECT g, random() AS r FROM generate_series(1, 20) AS g)
+SELECT bool_and(a.r = b.r) AS same FROM x AS a JOIN x AS b USING (g);
+same
+f
+(1 row)
+-- (b) MATERIALIZED and the default evaluate the definition once.
+WITH x AS MATERIALIZED (SELECT g, random() AS r FROM generate_series(1, 20) AS g)
+SELECT bool_and(a.r = b.r) AS same FROM x AS a JOIN x AS b USING (g);
+same
+t
+(1 row)
+WITH x AS (SELECT g, random() AS r FROM generate_series(1, 20) AS g)
+SELECT bool_and(a.r = b.r) AS same FROM x AS a JOIN x AS b USING (g);
+same
+t
+(1 row)
+-- (c) No CTE node: each reference is the definition's own scan.
+EXPLAIN (COSTS OFF) WITH x AS NOT MATERIALIZED (SELECT g, random() AS r FROM generate_series(1, 20) AS g)
+SELECT bool_and(a.r = b.r) FROM x AS a JOIN x AS b USING (g);
+QUERY PLAN
+Aggregate
+  ->  Result
+        ->  Nested Loop
+              Join Filter: (g.g = g_1.g)
+              ->  Result
+                    ->  Function Scan on generate_series g
+              ->  Materialize
+                    ->  Result
+                          ->  Function Scan on generate_series g_1
+(9 rows)
+EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF, SUMMARY OFF)
+WITH x AS NOT MATERIALIZED (SELECT g FROM generate_series(1, 20) AS g)
+SELECT count(*) FROM x AS a JOIN x AS b USING (g);
+QUERY PLAN
+[{"Plan":{"Actual Loops":1,"Actual Rows":1.0,"Node Type":"Aggregate","Partial Mode":"Simple","Plans":[{"Actual Loops":1,"Actual Rows":20.0,"Join Filter":"(g.g = g_1.g)","Join Type":"Inner","Node Type":"Nested Loop","Parent Relationship":"Outer","Plans":[{"Actual Loops":1,"Actual Rows":20.0,"Alias":"g","Function Name":"generate_series","Node Type":"Function Scan","Parent Relationship":"Outer"},{"Actual Loops":20,"Actual Rows":20.0,"Node Type":"Materialize","Parent Relationship":"Inner","Plans":[{"Actual Loops":1,"Actual Rows":20.0,"Alias":"g_1","Function Name":"generate_series","Node Type":"Function Scan","Parent Relationship":"Outer"}]}],"Rows Removed by Join Filter":380.0}],"Strategy":"Plain"}}]
+(1 row)
+-- (d) A single reference still inlines.
+EXPLAIN (COSTS OFF) WITH x AS NOT MATERIALIZED (SELECT g FROM generate_series(1, 20) AS g) SELECT count(*) FROM x;
+QUERY PLAN
+Aggregate
+  ->  Function Scan on generate_series g
+(2 rows)
+-- Among other definitions the copies go where the references are; the
+-- others follow the default rules.
+EXPLAIN (COSTS OFF) WITH a AS NOT MATERIALIZED (SELECT g FROM generate_series(1, 20) AS g),
+  b AS MATERIALIZED (SELECT g * 2 AS h FROM generate_series(1, 5) AS g)
+SELECT count(*) FROM a AS x JOIN a AS y USING (g), b;
+QUERY PLAN
+Aggregate
+  CTE b
+    ->  Result
+          ->  Function Scan on generate_series g
+  ->  Nested Loop
+        ->  Nested Loop
+              Join Filter: (g.g = g_1.g)
+              ->  Function Scan on generate_series g
+              ->  Materialize
+                    ->  Function Scan on generate_series g_1
+        ->  Materialize
+              ->  CTE Scan on b
+(12 rows)
+WITH a AS NOT MATERIALIZED (SELECT g, random() AS r FROM generate_series(1, 20) AS g),
+  b AS (SELECT g, r FROM a)
+SELECT (SELECT bool_and(x.r = y.r) FROM b AS x JOIN b AS y USING (g)) AS b_once,
+  (SELECT bool_and(p.r = q.r) FROM a AS p JOIN a AS q USING (g)) AS a_per_reference;
+b_once|a_per_reference
+t|f
+(1 row)
+-- A copy would be read where later siblings are visible, and a sibling may
+-- be named like one of its tables: that definition stays materialized, so
+-- its body keeps reading the table.
+CREATE TABLE nm_t (a int);
+INSERT INTO nm_t VALUES (1), (2);
+WITH x AS NOT MATERIALIZED (SELECT * FROM nm_t), t AS (SELECT 3 AS a)
+SELECT count(*) AS rows FROM x AS p JOIN x AS q ON true;
+rows
+4
+(1 row)
+WITH x AS NOT MATERIALIZED (SELECT * FROM nm_t), t AS (SELECT 3 AS a)
+SELECT count(*) AS rows FROM x;
+rows
+2
+(1 row)
+DROP TABLE nm_t;
+-- One read without the keyword: side effects are materialized, as
+-- PostgreSQL does; NOT MATERIALIZED still evaluates at the reference.
+CREATE SEQUENCE nm_s START WITH 1;
+EXPLAIN (COSTS OFF) WITH x AS (SELECT nextval('nm_s') AS v FROM generate_series(1, 5)) SELECT v FROM x LIMIT 1;
+QUERY PLAN
+Limit
+  CTE x
+    ->  Result
+          ->  Function Scan on generate_series
+  ->  CTE Scan on x
+(5 rows)
+WITH x AS (SELECT nextval('nm_s') AS v FROM generate_series(1, 5)) SELECT v FROM x LIMIT 1;
+v
+1
+(1 row)
+SELECT nextval('nm_s') AS after_materialized;
+after_materialized
+6
+(1 row)
+WITH x AS NOT MATERIALIZED (SELECT nextval('nm_s') AS v FROM generate_series(1, 5)) SELECT v FROM x LIMIT 1;
+v
+7
+(1 row)
+SELECT nextval('nm_s') AS after_inlined;
+after_inlined
+8
+(1 row)
+DROP SEQUENCE nm_s;
+-- The policy holds for prepared statements and cursors.
+PREPARE nm_p AS WITH x AS NOT MATERIALIZED (SELECT g, random() AS r FROM generate_series(1, 20) AS g)
+SELECT bool_and(a.r = b.r) FROM x AS a JOIN x AS b USING (g);
+EXECUTE nm_p;
+bool_and
+f
+(1 row)
+DEALLOCATE nm_p;
+BEGIN;
+DECLARE nm_c CURSOR FOR WITH x AS NOT MATERIALIZED (SELECT g, random() AS r FROM generate_series(1, 20) AS g)
+SELECT bool_and(a.r = b.r) FROM x AS a JOIN x AS b USING (g);
+FETCH ALL IN nm_c;
+bool_and
+f
+(1 row)
+CLOSE nm_c;
+COMMIT;
+-- A WITH clause inside a derived table is lifted first, then copied.
+EXPLAIN (COSTS OFF) SELECT count(*) FROM (WITH x AS NOT MATERIALIZED (SELECT g FROM generate_series(1, 20) AS g)
+  SELECT * FROM x AS a JOIN x AS b USING (g)) AS s;
+QUERY PLAN
+Aggregate
+  ->  Nested Loop
+        Join Filter: (g.g = g_1.g)
+        ->  Function Scan on generate_series g
+        ->  Materialize
+              ->  Function Scan on generate_series g_1
+(6 rows)
+SELECT count(*) AS rows FROM (WITH x AS NOT MATERIALIZED (SELECT g FROM generate_series(1, 20) AS g)
+  SELECT * FROM x AS a JOIN x AS b USING (g)) AS s;
+rows
+20
+(1 row)
+-- A single read inside a clause the session materializes anyway is copied
+-- too: the optimizer never sees that definition.
+EXPLAIN (COSTS OFF) WITH a AS NOT MATERIALIZED (SELECT g FROM generate_series(1, 20) AS g),
+  b AS MATERIALIZED (SELECT 1 AS h)
+SELECT count(*) FROM a, b;
+QUERY PLAN
+Aggregate
+  CTE b
+    ->  Result
+  ->  Nested Loop
+        ->  Function Scan on generate_series g
+        ->  CTE Scan on b
+(6 rows)

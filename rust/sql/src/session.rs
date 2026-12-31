@@ -1235,7 +1235,18 @@ impl Session {
                 let values = self.execute_arguments(&self.read_access()?, &statement.metadata, args)
                     .map_err(|err| parsed.locate(err))?;
                 let parsed = statement.parse(settings)?;
-                match parsed.classify()? {
+                let mut classified = parsed.classify()?;
+                let types = statement.metadata.binding_parameters();
+                let rewritten;
+                if let Statement::Select { query, .. } = &mut classified {
+                    // The same WITH policy as a direct statement: NOT
+                    // MATERIALIZED copies, side effects materialized.
+                    rewritten = self.read_cte_policy(*query, types).map_err(|e| parsed.locate(e))?;
+                    if let Some(node) = &rewritten {
+                        query.node = node;
+                    }
+                }
+                match classified {
                     Statement::Select { query, explain: None } => {
                         if !statement.metadata.write_targets.is_empty() {
                             let prepared = Some((&statement.metadata, values.as_slice()));
@@ -1245,7 +1256,6 @@ impl Session {
                             }
                             return self.materialized_query(query, prepared, &mut emit);
                         }
-                        let types = statement.metadata.binding_parameters();
                         if let Some(options) = explain {
                             let compile = |access: &Access<'_>| {
                                 let (plan, origins, choice) = prepared::plan(access, query, &statement.metadata, &values, true)?;
