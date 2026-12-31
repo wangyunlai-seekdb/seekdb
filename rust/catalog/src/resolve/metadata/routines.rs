@@ -138,12 +138,7 @@ impl RoutineCatalog<'_, '_> {
                 (vec!["i".to_owned(); types.len()], types)
             }
         };
-        let names = proc
-            .proargnames
-            .as_deref()
-            .map(|s| sql_types::postgres::decode_text_array(s).ok_or(Error::InvalidCatalog))
-            .transpose()?
-            .unwrap_or_default();
+        let names = proc.parameter_names()?.unwrap_or_default();
         let defaults = if owner {
             self.resolver.parameter_defaults(proc)?.0
         } else {

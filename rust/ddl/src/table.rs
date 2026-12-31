@@ -40,6 +40,22 @@ use crate::notices::Notices;
 use catalog_types::native_table::VersionedColumns;
 use row_store::RowCodec;
 
+fn multiple_primary_keys(table: &str) -> error::Error {
+    sql_error::Diagnostic::error(
+        sql_error::SqlState::INVALID_TABLE_DEFINITION,
+        format!(r#"multiple primary keys for table "{table}" are not allowed"#),
+    )
+    .into()
+}
+
+fn primary_key_error(table: &str, error: error::Error) -> error::Error {
+    if matches!(error.downcast_ref(), Some(catalog::Error::MultiplePrimaryKeys)) {
+        multiple_primary_keys(table)
+    } else {
+        error
+    }
+}
+
 pub(crate) fn create_table<'sql>(
     runtime: &impl Execution,
     ddl: &Ddl<'_, impl catalog_storage::SchemaChange>,
@@ -86,11 +102,7 @@ pub(crate) fn create_table<'sql>(
             if let Some(key) = copy.primary.take() {
                 if columns.indexes.iter().any(|i| i.primary) || columns.columns.iter().any(|c| c.key_position != 0)
                 {
-                    return Err(sql_error::Diagnostic::error(
-                        sql_error::SqlState::INVALID_TABLE_DEFINITION,
-                        format!(r#"multiple primary keys for table "{}" are not allowed"#, name.table),
-                    )
-                    .into());
+                    return Err(multiple_primary_keys(name.table));
                 }
                 columns.indexes.push(key);
             }
@@ -193,16 +205,7 @@ pub(crate) fn create_table<'sql>(
             name, definition, partition, expressions, identity_names: columns.identity_names,
         })?;
         for copy in &copies {
-            ddl.finish_copy(name, copy).map_err(|err| {
-                if matches!(err.downcast_ref(), Some(catalog::Error::MultiplePrimaryKeys)) {
-                    return sql_error::Diagnostic::error(
-                        sql_error::SqlState::INVALID_TABLE_DEFINITION,
-                        format!(r#"multiple primary keys for table "{}" are not allowed"#, name.table),
-                    )
-                    .into();
-                }
-                err
-            })?;
+            ddl.finish_copy(name, copy).map_err(|error| primary_key_error(name.table, error))?;
         }
         if !parents.copies.is_empty() {
             ddl.link_parents(name, &parents)?;

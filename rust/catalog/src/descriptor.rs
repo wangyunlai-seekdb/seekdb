@@ -164,15 +164,27 @@ impl Attribute {
     }
 
     pub(crate) fn catalog_column(rel: Oid, num: i16, name: &str, ty: Oid) -> Self {
-        Attribute {
+        let layout = (i64::from(ty.len_bytes()), ty.alignment(), ty.storage());
+        Self::unversioned_column(rel, num, name, ty, layout)
+    }
+
+    /// Catalog and view columns have no physical column history.
+    pub(crate) fn unversioned_column(
+        rel: Oid,
+        num: i16,
+        name: &str,
+        type_oid: Oid,
+        (length, alignment, storage): (i64, &str, &str),
+    ) -> Self {
+        Self {
             _key: Self::key_for(rel, num),
             attrelid: rel,
             attname: name.into(),
             attnum: num.into(),
-            atttypid: ty,
-            attlen: ty.len_bytes().into(),
-            attalign: ty.alignment().into(),
-            attstorage: ty.storage().into(),
+            atttypid: type_oid,
+            attlen: length,
+            attalign: alignment.into(),
+            attstorage: storage.into(),
             attcompression: String::new(),
             attstattarget: None,
             attoptions: None,

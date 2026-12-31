@@ -74,11 +74,4 @@ impl<S: catalog_storage::SchemaChange> Ddl<'_, S> {
     pub(crate) fn alter_function(&self, oid: Oid, change: catalog::FunctionChange<'_>) -> error::Result<()> {
         self.execute(|catalog| Ok(catalog.alter_function(oid, change)?))
     }
-
-    pub(crate) fn drop_function(&self, oid: Oid, behavior: DropBehavior) -> error::Result<()> {
-        self.execute(|catalog| {
-            let target = catalog.function_for_drop(oid)?;
-            self.delete_objects(&catalog, &[target], behavior, &mut [])
-        })
-    }
 }

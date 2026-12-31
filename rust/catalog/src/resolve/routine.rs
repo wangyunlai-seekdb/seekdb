@@ -99,22 +99,28 @@ impl Proc {
         Ok(Some((modes, types)))
     }
 
+    /// All declared positions, including OUT parameters. Only input
+    /// argument names are checked against pronargs.
+    pub(super) fn parameter_names(&self) -> Result<Option<Vec<String>>> {
+        self.proargnames
+            .as_deref()
+            .map(|names| sql_types::postgres::decode_text_array(names).ok_or(Error::InvalidCatalog))
+            .transpose()
+    }
+
     pub(crate) fn argument_names(&self) -> Result<Vec<String>> {
-        match &self.proargnames {
-            None => Ok(Vec::new()),
-            Some(names) => {
-                let mut names = sql_types::postgres::decode_text_array(names).ok_or(Error::InvalidCatalog)?;
-                if let Some(modes) = &self.proargmodes {
-                    let modes = sql_types::postgres::decode_text_array(modes).ok_or(Error::InvalidCatalog)?;
-                    if names.len() != modes.len() { return Err(Error::InvalidCatalog); }
-                    names = names.into_iter().zip(modes)
-                        .filter_map(|(name, mode)| matches!(mode.as_str(), "i" | "b" | "v").then_some(name))
-                        .collect();
-                }
-                if names.len() as i64 != self.pronargs { return Err(Error::InvalidCatalog); }
-                Ok(names)
-            }
+        let Some(mut names) = self.parameter_names()? else {
+            return Ok(Vec::new());
+        };
+        if let Some(modes) = &self.proargmodes {
+            let modes = sql_types::postgres::decode_text_array(modes).ok_or(Error::InvalidCatalog)?;
+            if names.len() != modes.len() { return Err(Error::InvalidCatalog); }
+            names = names.into_iter().zip(modes)
+                .filter_map(|(name, mode)| matches!(mode.as_str(), "i" | "b" | "v").then_some(name))
+                .collect();
         }
+        if names.len() as i64 != self.pronargs { return Err(Error::InvalidCatalog); }
+        Ok(names)
     }
 }
 
@@ -569,14 +575,7 @@ impl Resolver<'_, '_> {
             if proc.prokind != ProcedureKind::Procedure {
                 continue;
             }
-            let names = proc
-                .proargnames
-                .as_deref()
-                .map(|data| {
-                    sql_types::postgres::decode_text_array(data).ok_or(Error::InvalidCatalog)
-                })
-                .transpose()?
-                .unwrap_or_default();
+            let names = proc.parameter_names()?.unwrap_or_default();
             let mut signature = self.load_function(proc.clone())?;
             let mut output_only = Vec::new();
             if let Some((modes, types)) = proc.parameter_modes()? {

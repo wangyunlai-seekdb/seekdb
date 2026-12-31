@@ -14,7 +14,7 @@
 
 //! Resolve a target once. Batch changes bind against locked descriptors and publish one layout.
 use crate::table::alter::{AlterTable, AlterTableCmd as Cmd};
-use crate::command::ColumnChange;
+use crate::command::{text, ColumnChange};
 use crate::Ddl;
 use crate::notices::Notices;
 use parser::TableReference;
@@ -108,7 +108,6 @@ pub(crate) fn execute(
         }
         return Ok(());
     }
-    let text = |s| std::str::from_utf8(s).map_err(|_| sql_error::syntax());
     // Single-command operations have their own lock and publication
     // protocols. Mixed statements always bind against the new layout.
     if actions.commands.len() > 1
@@ -201,16 +200,7 @@ pub(crate) fn execute(
     if !actions.commands.is_empty() {
         access.with_evaluator(|evaluator| {
             crate::table::batch::plan(ddl, binding, evaluator, resolver, &relation, expected, actions, notices)
-        }).map_err(|error| {
-            if matches!(error.downcast_ref(), Some(catalog::Error::MultiplePrimaryKeys)) {
-                return sql_error::Diagnostic::error(
-                    sql_error::SqlState::INVALID_TABLE_DEFINITION,
-                    format!(r#"multiple primary keys for table "{}" are not allowed"#, owner.table),
-                )
-                .into();
-            }
-            error
-        })?;
+        }).map_err(|error| super::primary_key_error(owner.table, error))?;
     }
     // Index expressions must bind against the final ALTER TYPE layout.
     for mut index in exclusions {

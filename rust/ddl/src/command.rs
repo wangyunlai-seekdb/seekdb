@@ -30,6 +30,10 @@ use crate::types::command::TypeCommand;
 use crate::sequence::Sequence;
 use parser::{Node, NodeKind, TableNameSyntax, TableReference};
 
+pub(crate) fn text(bytes: &[u8]) -> error::Result<&str> {
+    std::str::from_utf8(bytes).map_err(|_| sql_error::syntax())
+}
+
 pub(crate) fn drop_behavior(node: &Node) -> DropBehavior {
     if node.drop_cascade() {
         DropBehavior::Cascade
@@ -197,14 +201,14 @@ pub(crate) fn lower<'a>(node: &'a Node, source: &'a [u8]) -> error::Result<Optio
         }
         NodeKind::CreatePartition => Operation::CreatePartition(crate::partition::CreatePartition::parse(node)?),
         NodeKind::CommentFunction => {
-            let (function, text) = node.function_comment().ok_or_else(sql_error::syntax)?;
-            let text = text.map(std::str::from_utf8).transpose().map_err(|_| sql_error::syntax())?;
+            let (function, comment) = node.function_comment().ok_or_else(sql_error::syntax)?;
+            let text = comment.map(text).transpose()?;
             Operation::CommentFunction(function, text)
         }
         NodeKind::CommentRelation => {
-            let (name, target, text) = node.relation_comment().ok_or_else(sql_error::syntax)?;
+            let (name, target, comment) = node.relation_comment().ok_or_else(sql_error::syntax)?;
             let owner = TableReference::from(name);
-            let text = text.map(std::str::from_utf8).transpose().map_err(|_| sql_error::syntax())?;
+            let text = comment.map(text).transpose()?;
             let object = match target {
                 parser::CommentTarget::Domain => return Ok(Some(Operation::CommentDomain(owner, None, text))),
                 parser::CommentTarget::DomainConstraint(name) => {
@@ -303,14 +307,11 @@ pub(crate) fn lower<'a>(node: &'a Node, source: &'a [u8]) -> error::Result<Optio
                 let target = TableReference::from(name);
                 return Ok(Some(Operation::AlterViewOptions(target, options::bind_alter_options(nodes, reset, true)?)));
             }
-            let dest = std::str::from_utf8(dest).map_err(|_| sql_error::syntax())?;
+            let dest = text(dest)?;
             Operation::AlterView {
                 target: TableReference::from(name),
                 change: match column {
-                    Some(column) => ViewChange::RenameColumn(
-                        std::str::from_utf8(column).map_err(|_| sql_error::syntax())?,
-                        dest,
-                    ),
+                    Some(column) => ViewChange::RenameColumn(text(column)?, dest),
                     None if node.changes_view_owner() => ViewChange::Owner(dest),
                     None if schema => ViewChange::SetSchema(dest),
                     None => ViewChange::Rename(dest),
@@ -387,7 +388,7 @@ pub(crate) fn lower<'a>(node: &'a Node, source: &'a [u8]) -> error::Result<Optio
         ),
         NodeKind::CreateSchema | NodeKind::RenameSchema | NodeKind::PgSchemaOwner | NodeKind::PgRenameRole => {
             let (name, dest, optional) = node.schema_change().ok_or_else(sql_error::unsupported)?;
-            let name = std::str::from_utf8(name).map_err(|_| sql_error::syntax())?;
+            let name = text(name)?;
             match node.kind() {
                 NodeKind::CreateSchema => Operation::CreateSchema {
                     name,
@@ -404,8 +405,7 @@ pub(crate) fn lower<'a>(node: &'a Node, source: &'a [u8]) -> error::Result<Optio
                 }),
                 _ => Operation::RenameSchema {
                     name,
-                    dest: std::str::from_utf8(dest.ok_or_else(sql_error::syntax)?)
-                        .map_err(|_| sql_error::syntax())?,
+                    dest: text(dest.ok_or_else(sql_error::syntax)?)?,
                 },
             }
         }
@@ -413,7 +413,7 @@ pub(crate) fn lower<'a>(node: &'a Node, source: &'a [u8]) -> error::Result<Optio
             let (targets, if_exists) = node.drop_targets().ok_or_else(sql_error::unsupported)?;
             let names = targets
                 .iter()
-                .map(|n| std::str::from_utf8(n.as_text()).map_err(|_| sql_error::syntax()))
+                .map(|node| text(node.as_text()))
                 .collect::<Result<_, _>>()?;
             Operation::DropSchema {
                 names,

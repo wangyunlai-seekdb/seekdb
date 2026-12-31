@@ -574,14 +574,7 @@ impl Resolver<'_, '_> {
         if p.user_defined() {
             let procedure = p.prokind == ProcedureKind::Procedure;
             if let Some((modes, types)) = p.parameter_modes()? {
-                let names = p
-                    .proargnames
-                    .as_deref()
-                    .map(|data| {
-                        sql_types::postgres::decode_text_array(data).ok_or(Error::InvalidCatalog)
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
+                let names = p.parameter_names()?.unwrap_or_default();
                 for (i, (mode, ty)) in modes.iter().zip(types).enumerate() {
                     match mode.as_str() {
                         "o" if i <= args.len() => {

@@ -183,7 +183,8 @@ pub(crate) fn binary_operator(
             };
             let label = resolver.operator_label(oid)?;
             let objects = resolver.operator_dependents(oid)?;
-            crate::notices::report_drop(ddl.drop_operator(oid, behavior), behavior, label, objects, notices)?;
+            let result = ddl.drop_object(behavior, |catalog| catalog.operator_for_drop(oid));
+            crate::notices::report_drop(result, behavior, label, objects, notices)?;
             Ok("DROP OPERATOR")
         }
     }
@@ -407,22 +408,16 @@ pub(crate) fn execute(
                     r#"operator {kind} "{}" does not exist for access method "{method}""#,
                     name.table
                 );
-                if if_exists {
-                    notices.push((
-                        SqlState::SUCCESSFUL_COMPLETION,
-                        format!("{message}, skipping"),
-                    ));
-                    return Ok(tag);
-                }
-                return Err(Diagnostic::error(SqlState::UNDEFINED_OBJECT, message).into());
+                notices.report_missing(if_exists, SqlState::UNDEFINED_OBJECT, message)?;
+                return Ok(tag);
             };
             if family {
-                ddl.drop_operator_family(oid, behavior)?;
+                ddl.drop_object(behavior, |catalog| catalog.operator_family_for_drop(oid))?;
             } else {
                 let objects = resolver.class_dependents(oid)?;
                 let label = format!("operator class {} for access method {method}", name.table);
                 crate::notices::report_drop(
-                    ddl.drop_operator_class(oid, behavior),
+                    ddl.drop_object(behavior, |catalog| catalog.operator_class_for_drop(oid)),
                     behavior,
                     label,
                     objects,

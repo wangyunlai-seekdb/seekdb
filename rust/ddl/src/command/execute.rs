@@ -175,9 +175,7 @@ impl<'sql> Command<'sql> {
                 return Ok(Outcome::Index(build));
             }
             DropRelations(drop) => {
-                let objects = drop.execute(ddl, |message| {
-                    notices.push((sql_error::SqlState::SUCCESSFUL_COMPLETION, message));
-                })?;
+                let objects = drop.execute(ddl, notices)?;
                 report_dropped(objects, notices);
                 drop.tag()
             }

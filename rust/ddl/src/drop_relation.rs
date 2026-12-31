@@ -14,6 +14,7 @@
 
 //! Relation drops resolve the whole batch before locking any target.
 use super::{Ddl, DropBehavior};
+use crate::notices::{missing_object, Notices};
 use catalog::{CatalogEdit, ObjectAddress, TableName};
 use catalog_storage::SchemaChange;
 use parser::{Node, NodeKind, TableMutationSyntax, TableNameSyntax};
@@ -61,7 +62,7 @@ impl<'sql> DropRelations<'sql> {
             }
             _ => return Ok(None),
         };
-        let behavior = if node.drop_cascade() { DropBehavior::Cascade } else { DropBehavior::Restrict };
+        let behavior = crate::command::drop_behavior(node);
         Ok(Some(Self { kind, targets, if_exists, behavior }))
     }
 
@@ -87,7 +88,7 @@ impl<'sql> DropRelations<'sql> {
     }
 
     pub(crate) fn execute<S: SchemaChange>(
-        &self, ddl: &Ddl<'_, S>, mut notice: impl FnMut(String),
+        &self, ddl: &Ddl<'_, S>, notices: &mut Notices,
     ) -> error::Result<Vec<String>> {
         if let Kind::Index { concurrently: true } = self.kind {
             if self.targets.len() != 1 {
@@ -105,11 +106,7 @@ impl<'sql> DropRelations<'sql> {
             // Preserve input order for errors and notices, including repeated misses.
             for target in self.targets {
                 let syntax = TableNameSyntax::from_relation(target);
-                let text = |node: &'sql Node| std::str::from_utf8(node.as_text()).map_err(|_| sql_error::syntax());
-                let name = TableName {
-                    schema: syntax.schema.map(text).transpose()?.unwrap_or(""),
-                    table: text(syntax.table)?,
-                };
+                let name = binding::declaration::object_name(&syntax)?;
                 if let Some(resolved) = resolver.relation(name)? {
                     names.push(resolved.name());
                     continue;
@@ -124,11 +121,7 @@ impl<'sql> DropRelations<'sql> {
                         Kind::Index { .. } => ("index", name.table, SqlState::UNDEFINED_OBJECT),
                     }
                 };
-                let message = format!(r#"{object} "{label}" does not exist"#);
-                if !self.if_exists {
-                    return Err(Diagnostic::error(state, message).into());
-                }
-                notice(format!("{message}, skipping"));
+                missing_object(object, label, state, self.if_exists, notices)?;
             }
             ddl.stage_drop(&catalog, names, self.kind, self.behavior).map_err(|err| {
                 // All target schemas existed on this snapshot. A namespace change

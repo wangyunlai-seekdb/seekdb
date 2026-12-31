@@ -570,43 +570,18 @@ impl Attribute {
 
     pub(crate) fn view_column(rel: Oid, position: usize, name: &str, ty: SqlType) -> Result<Self> {
         check_name(name)?;
-        let attnum = i64::from(i16::try_from(position + 1)?);
+        let attnum = i16::try_from(position + 1)?;
+        let layout = (
+            ty.builtin().map_or(-1, |t| i64::from(t.len_bytes())),
+            ty.base_type().builtin().map_or(if ty.is_composite() { "d" } else { "i" }, Oid::alignment),
+            ty.builtin().map_or(if ty.is_composite() { "x" } else { "p" }, |t| t.storage()),
+        );
         Ok(Self {
-            _key: (i64::from(rel) << 16) | attnum,
-            attrelid: rel,
-            attnum,
-            attname: name.into(),
-            atttypid: ty.oid(),
             atttypmod: ty.typmod().into(),
             attcollation: ty.collation_oid(),
-            attlen: ty.builtin().map_or(-1, |t| i64::from(t.len_bytes())),
-            attalign: ty.base_type().builtin().map_or(if ty.is_composite() { "d" } else { "i" }, Oid::alignment).into(),
-            attstorage: ty.builtin().map_or(if ty.is_composite() { "x" } else { "p" }, |t| t.storage()).into(),
-            attcompression: String::new(),
-            attstattarget: None,
-            attoptions: None,
-            attfdwoptions: None,
-            attacl: None,
             attnotnull: 0,
-            atthasdef: 0,
-            atthasmissing: 0,
-            attmissingval: None,
-            attidentity: String::new(),
-            attgenerated: String::new(),
-            attislocal: 1,
-            attinhcount: 0,
-            attisdropped: 0,
-            _id: attnum,
-            _kind: 0,
-            _key_position: 0,
-            _added: 0,
-            _dropped: 0,
-            _size: 0,
-            _precision: 0,
-            _scale: 0,
-            _missing: Vec::new(),
-            _has_missing: 0,
-            _virtual: 0,
+            _id: attnum.into(),
+            ..Self::unversioned_column(rel, attnum, name, ty.oid(), layout)
         })
     }
 }

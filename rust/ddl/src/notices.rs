@@ -20,6 +20,19 @@ impl Notices {
         self.0.push(sql_error::Notice::new("NOTICE", state, message));
     }
 
+    pub(crate) fn report_missing(
+        &mut self,
+        if_exists: bool,
+        state: sql_error::SqlState,
+        message: String,
+    ) -> error::Result<()> {
+        if !if_exists {
+            return Err(sql_error::Diagnostic::error(state, message).into());
+        }
+        self.push((sql_error::SqlState::SUCCESSFUL_COMPLETION, format!("{message}, skipping")));
+        Ok(())
+    }
+
     pub fn detail(&mut self, message: String, detail: String) {
         let mut notice = sql_error::Notice::new("NOTICE", sql_error::SqlState::SUCCESSFUL_COMPLETION, message);
         notice.detail = Some(detail);
@@ -110,11 +123,7 @@ pub(crate) fn missing_object(
     kind: &str, label: &str, state: sql_error::SqlState, if_exists: bool, notices: &mut Notices,
 ) -> error::Result<()> {
     let message = format!(r#"{kind} "{label}" does not exist"#);
-    if !if_exists {
-        return Err(sql_error::Diagnostic::error(state, message).into());
-    }
-    notices.push((sql_error::SqlState::SUCCESSFUL_COMPLETION, format!("{message}, skipping")));
-    Ok(())
+    notices.report_missing(if_exists, state, message)
 }
 
 pub(crate) fn member_owner<'a>(

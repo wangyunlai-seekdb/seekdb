@@ -16,14 +16,11 @@ mod storage;
 
 use crate::host::Execution;
 use binding::declaration::object_name;
+use crate::command::text;
 use crate::Ddl;
 use crate::notices::Notices;
 use parser::{StatisticsCommand, TableNameSyntax};
 use sql_error::SqlState;
-
-fn string(bytes: &[u8]) -> error::Result<&str> {
-    std::str::from_utf8(bytes).map_err(|_| sql_error::syntax())
-}
 
 pub(crate) fn execute(
     runtime: &impl Execution,
@@ -46,7 +43,7 @@ pub(crate) fn execute(
                 Some(n) => Some(resolver.creation_target(object_name(&n)?)?),
                 None => None,
             };
-            let kinds = kinds.iter().map(|k| string(k.as_text())).collect::<error::Result<Vec<_>>>()?;
+            let kinds = kinds.iter().map(|k| text(k.as_text())).collect::<error::Result<Vec<_>>>()?;
             let items = items
                 .iter()
                 .map(|item| {
@@ -90,7 +87,7 @@ pub(crate) fn execute(
             Ok("DROP STATISTICS")
         }
         StatisticsCommand::Comment(name, comment) => {
-            ddl.comment_statistics(resolve(name)?, comment.map(string).transpose()?)?;
+            ddl.comment_statistics(resolve(name)?, comment.map(text).transpose()?)?;
             Ok("COMMENT")
         }
         StatisticsCommand::Target(name, target) => {

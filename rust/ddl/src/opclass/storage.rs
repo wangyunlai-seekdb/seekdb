@@ -12,19 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{Ddl, DropBehavior};
+use crate::Ddl;
 use catalog::{OperatorClassDefinition, Oid, TableName};
 
 impl<S: catalog_storage::SchemaChange> Ddl<'_, S> {
     pub(crate) fn create_operator(&self, name: TableName<'_>, left: Oid, right: Oid, function: Oid, options: catalog::OperatorOptions<'_>) -> error::Result<()> {
         self.execute(|catalog| Ok(catalog.stage_operator(name, left, right, function, options)?))
-    }
-
-    pub(crate) fn drop_operator(&self, oid: Oid, behavior: DropBehavior) -> error::Result<()> {
-        self.execute(|catalog| {
-            let target = catalog.operator_for_drop(oid)?;
-            self.delete_objects(&catalog, &[target], behavior, &mut [])
-        })
     }
 
     pub(crate) fn create_operator_family(&self, name: TableName<'_>, method: catalog::IndexMethod) -> error::Result<()> {
@@ -41,19 +34,5 @@ impl<S: catalog_storage::SchemaChange> Ddl<'_, S> {
         def: OperatorClassDefinition,
     ) -> error::Result<()> {
         self.execute(|catalog| Ok(catalog.stage_operator_class(name, def)?))
-    }
-
-    pub(crate) fn drop_operator_class(&self, oid: Oid, behavior: DropBehavior) -> error::Result<()> {
-        self.execute(|catalog| {
-            let target = catalog.operator_class_for_drop(oid)?;
-            self.delete_objects(&catalog, &[target], behavior, &mut [])
-        })
-    }
-
-    pub(crate) fn drop_operator_family(&self, oid: Oid, behavior: DropBehavior) -> error::Result<()> {
-        self.execute(|catalog| {
-            let target = catalog.operator_family_for_drop(oid)?;
-            self.delete_objects(&catalog, &[target], behavior, &mut [])
-        })
     }
 }

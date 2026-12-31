@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! CREATE, ALTER and DROP TRIGGER.
+use crate::command::text;
 use crate::Ddl;
 use crate::notices::Notices;
 use crate::host::Routines;
@@ -20,10 +21,6 @@ use binding::declaration::object_name;
 use catalog::Resolver;
 use parser::StatementTrigger;
 use sql_error::{Diagnostic, SqlState};
-
-fn text(data: &[u8]) -> error::Result<&str> {
-    std::str::from_utf8(data).map_err(|_| sql_error::syntax())
-}
 
 fn validate_target<'a>(
     target: &catalog::ResolvedRelation<'_, '_>, event: i64, references: &[parser::TransitionName<'a>],
@@ -255,13 +252,7 @@ pub(crate) fn execute(
             if !ddl.drop_trigger(target, name)? {
                 let kind = if if_exists { "relation" } else { "table" };
                 let message = format!(r#"trigger "{name}" for {kind} "{}" does not exist"#, target.table);
-                if !if_exists {
-                    return Err(Diagnostic::error(SqlState::UNDEFINED_OBJECT, message).into());
-                }
-                notices.push((
-                    SqlState::SUCCESSFUL_COMPLETION,
-                    format!("{message}, skipping"),
-                ));
+                notices.report_missing(if_exists, SqlState::UNDEFINED_OBJECT, message)?;
             }
             Ok("DROP TRIGGER")
         }

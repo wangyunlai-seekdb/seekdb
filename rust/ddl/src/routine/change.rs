@@ -175,7 +175,7 @@ pub(super) fn apply(
     );
     let objects = resolver.function_dependents(oid)?;
     crate::notices::report_drop(
-        ddl.drop_function(oid, behavior),
+        ddl.drop_object(behavior, |catalog| catalog.function_for_drop(oid)),
         behavior,
         label,
         objects,

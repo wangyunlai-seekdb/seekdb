@@ -12,13 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::command::text;
 use crate::Ddl;
 use crate::table::definition::ForeignKey;
 use catalog::{ForeignKeySpec, ReferenceAction, TableName};
-
-fn text(bytes: &[u8]) -> error::Result<&str> {
-    std::str::from_utf8(bytes).map_err(|_| sql_error::syntax())
-}
 
 impl<S: catalog_storage::SchemaChange> Ddl<'_, S> {
     pub(crate) fn add_foreign_keys(&self, child: TableName<'_>, keys: Vec<ForeignKey<'_>>) -> error::Result<()> {
@@ -44,15 +41,7 @@ pub fn bind<'a>(
         return Err(sql_error::Diagnostic::error(sql_error::SqlState::SYNTAX_ERROR,
             message).at_offset(offset).into());
     }
-    let name = TableName {
-        schema: key
-            .parent
-            .schema
-            .map(|n| text(n.as_text()))
-            .transpose()?
-            .unwrap_or(""),
-        table: text(key.parent.table.as_text())?,
-    };
+    let name = binding::declaration::object_name(&key.parent)?;
     let parent = resolver
         .relation(name)?
         .ok_or_else(|| sql_error::Diagnostic::error(sql_error::SqlState::UNDEFINED_TABLE,

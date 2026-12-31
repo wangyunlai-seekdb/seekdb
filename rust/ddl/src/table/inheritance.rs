@@ -78,6 +78,7 @@ pub fn expand(
     let mut copies = Vec::new();
     for clause in table.elements.iter().filter_map(parser::Node::like_clause) {
         let source = binding::declaration::object_name(&clause.source)?;
+        let source_offset = || clause.source.schema.unwrap_or(clause.source.table).span().start;
         let source = resolver.relation(source)?.ok_or_else(|| {
             let name = if source.schema.is_empty() {
                 source.table.to_owned()
@@ -88,14 +89,7 @@ pub fn expand(
                 sql_error::SqlState::UNDEFINED_TABLE,
                 format!(r#"relation "{name}" does not exist"#),
             )
-            .at_offset(
-                clause
-                    .source
-                    .schema
-                    .unwrap_or(clause.source.table)
-                    .span()
-                    .start,
-            )
+            .at_offset(source_offset())
         })?;
         if source.is_index() || source.is_sequence() {
             let kind = if source.is_index() {
@@ -111,16 +105,7 @@ pub fn expand(
                 ),
             );
             report.detail = Some(format!("This operation is not supported for {kind}."));
-            return Err(report
-                .at_offset(
-                    clause
-                        .source
-                        .schema
-                        .unwrap_or(clause.source.table)
-                        .span()
-                        .start,
-                )
-                .into());
+            return Err(report.at_offset(source_offset()).into());
         }
         let mut copy = ddl.copy_definition(
             source.name(),

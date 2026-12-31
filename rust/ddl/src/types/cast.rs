@@ -22,7 +22,7 @@ use catalog::{Oid, Resolver, TableName};
 use crate::DropBehavior;
 use sql_types::postgres::routines::CastMethod;
 use parser::{CastAction, CastSyntax, Node};
-use sql_error::{Diagnostic, SqlState};
+use sql_error::SqlState;
 
 fn endpoint(
     resolver: Resolver<'_, '_>,
@@ -87,7 +87,7 @@ pub fn execute(
         }
         CastAction::Drop { if_exists } => {
             if let Some(oid) = resolver.cast_oid(source, target)? {
-                ddl.drop_cast(oid, behavior)?;
+                ddl.drop_object(behavior, |catalog| catalog.cast_for_drop(oid))?;
             } else {
                 let label = |node: &Node, oid: Oid| {
                     if if_exists {
@@ -100,13 +100,7 @@ pub fn execute(
                     label(syntax.source, source)?,
                     label(syntax.target, target)?
                 );
-                if !if_exists {
-                    return Err(Diagnostic::error(SqlState::UNDEFINED_OBJECT, message).into());
-                }
-                notices.push((
-                    SqlState::SUCCESSFUL_COMPLETION,
-                    format!("{message}, skipping"),
-                ));
+                notices.report_missing(if_exists, SqlState::UNDEFINED_OBJECT, message)?;
             }
             Ok("DROP CAST")
         }

@@ -600,15 +600,11 @@ fn apply_column<'a, 'eval>(
                     r#"column "{}" of relation "{relname}" is not a generated column"#,
                     String::from_utf8_lossy(name)
                 );
-                if if_exists {
-                    notices.push((sql_error::SqlState::SUCCESSFUL_COMPLETION, format!("{message}, skipping")));
-                    return Ok(());
-                }
-                return Err(sql_error::Diagnostic::error(
+                return notices.report_missing(
+                    if_exists,
                     sql_error::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
                     message,
-                )
-                .into());
+                );
             }
             if expression.is_none() && column.storage.virtual_only {
                 let mut error = sql_error::Diagnostic::error(

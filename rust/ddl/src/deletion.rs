@@ -43,6 +43,18 @@ impl<S: catalog_storage::SchemaChange> Ddl<'_, S> {
         Ok(notices)
     }
 
+    /// Resolve and lock the target in the same savepoint and snapshot as deletion.
+    pub(super) fn drop_object(
+        &self,
+        behavior: DropBehavior,
+        target: impl FnOnce(&CatalogEdit<'_>) -> Result<ObjectAddress, catalog::Error>,
+    ) -> error::Result<()> {
+        self.execute(|catalog| {
+            let root = target(&catalog)?;
+            self.delete_objects(&catalog, &[root], behavior, &mut [])
+        })
+    }
+
     pub(super) fn delete_objects(
         &self,
         catalog: &CatalogEdit<'_>,
