@@ -533,6 +533,7 @@ impl<T, I> Path<T, I> {
                         keys: vec![(y, InputSlot(1))],
                         build_left: false,
                         widths: (nr, 4),
+                        outer_layout: None,
                     },
                     condition: condition(InnerReuse::Scan, false),
                 };

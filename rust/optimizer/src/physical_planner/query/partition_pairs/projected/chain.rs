@@ -196,6 +196,7 @@ impl Continuation {
                         keys: vec![(key, InputSlot(self.width))],
                         widths: (width, columns.len()),
                         build_left: false,
+                        outer_layout: None,
                     },
                 };
                 let result = Node::Projection {

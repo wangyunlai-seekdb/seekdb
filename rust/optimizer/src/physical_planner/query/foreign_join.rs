@@ -222,6 +222,7 @@ fn hash<T, I>(
             keys,
             widths,
             build_left: true,
+            outer_layout: None,
         },
         condition: JoinCondition {
             reuse: InnerReuse::Scan,

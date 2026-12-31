@@ -87,6 +87,8 @@ where
 mod merge_join;
 mod full_hash;
 pub use full_hash::IntChains;
+mod hash_join;
+pub use hash_join::HashJoinStats;
 mod nested_loop;
 
 mod write;

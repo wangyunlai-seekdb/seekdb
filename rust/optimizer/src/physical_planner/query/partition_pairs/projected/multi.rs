@@ -189,6 +189,7 @@ impl Request {
                             .collect(),
                         widths: (x + k, y + k),
                         build_left: n < m,
+                        outer_layout: None,
                     },
                     condition: JoinCondition {
                         output: JoinOutput::PreserveLeft { null_width: y + k },

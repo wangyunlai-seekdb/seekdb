@@ -873,6 +873,7 @@ pub(super) fn hash_right_prefix(
         keys,
         build_left: false,
         widths,
+        outer_layout: None,
     })
 }
 

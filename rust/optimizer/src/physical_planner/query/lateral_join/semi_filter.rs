@@ -184,6 +184,7 @@ pub(in super::super) fn apply<T, I>(
                 keys: vec![pair],
                 build_left: true,
                 widths: (a.len(), b.len()),
+                outer_layout: None,
             };
         }
     }

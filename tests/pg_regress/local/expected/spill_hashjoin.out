@@ -1,0 +1,153 @@
+-- The hash join of two keys (`HashPairs`) spills past work_mem times
+-- hash_mem_multiplier: the build side into hash batches with one batch
+-- resident, the probe side routed by the same hash bits, every other
+-- batch replayed as a small in-memory join. The plans that hash on both
+-- keys keep the result of the in-memory run; a key whose rows alone exceed
+-- a batch cannot be split further and ends with out of memory, the error
+-- PostgreSQL reports when its own skew handling fails (the sort-merge path
+-- for such keys is not in yet); temp_file_limit caps the files. Run with
+-- psql 19 in a fresh database.
+\pset format unaligned
+\pset pager off
+\encoding UTF8
+CREATE TABLE a (k1 int, k2 int, p text);
+CREATE TABLE b (k1 int, k2 int, q text);
+CREATE TABLE s (k1 int, k2 int, p text);
+INSERT INTO a SELECT g % 300, g % 7, 'a' || g FROM generate_series(1, 3000) AS g;
+INSERT INTO b SELECT g % 300, g % 5, 'b' || g FROM generate_series(1, 2000) AS g;
+INSERT INTO s SELECT g, 1, 's' || g FROM generate_series(1, 1500) AS g;
+ANALYZE a;
+ANALYZE b;
+ANALYZE s;
+-- The plans that hash on both keys: a full join either way round, a
+-- grouped inner join, and a grouped left join whose preserved side is the
+-- smaller one, so it is the build.
+SET work_mem = '64kB';
+EXPLAIN (COSTS OFF) SELECT count(*) FROM a FULL JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2;
+QUERY PLAN
+Aggregate
+  ->  Hash Full Join
+        Hash Cond: ((a.k1 = b.k1) AND (a.k2 = b.k2))
+        ->  Seq Scan on a
+        ->  Hash
+              ->  Seq Scan on b
+(6 rows)
+EXPLAIN (COSTS OFF) SELECT count(*) FROM a JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2 GROUP BY a.k1;
+QUERY PLAN
+GroupAggregate
+  Group Key: a.k1
+  ->  Sort
+        Sort Key: a.k1
+        ->  Hash Join
+              Hash Cond: ((a.k1 = b.k1) AND (a.k2 = b.k2))
+              ->  Seq Scan on a
+              ->  Hash
+                    ->  Seq Scan on b
+(9 rows)
+EXPLAIN (COSTS OFF) SELECT count(*) FROM s LEFT JOIN b ON s.k1 = b.k1 AND s.k2 = b.k2 GROUP BY s.k1;
+QUERY PLAN
+GroupAggregate
+  Group Key: s.k1
+  ->  Sort
+        Sort Key: s.k1
+        ->  Hash Right Join
+              Hash Cond: ((b.k1 = s.k1) AND (b.k2 = s.k2))
+              ->  Seq Scan on b
+              ->  Hash
+                    ->  Seq Scan on s
+(9 rows)
+RESET work_mem;
+-- In memory: the reference result of every shape, with a payload column.
+CREATE TABLE mem_full AS SELECT a.p, b.q FROM a FULL JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2;
+CREATE TABLE mem_rev AS SELECT b.q, a.p FROM b FULL JOIN a ON a.k1 = b.k1 AND a.k2 = b.k2;
+CREATE TABLE mem_inner AS SELECT a.k1, count(*) AS n FROM a JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2 GROUP BY a.k1;
+CREATE TABLE mem_left AS SELECT s.p, count(*) AS n FROM s LEFT JOIN b ON s.k1 = b.k1 AND s.k2 = b.k2 GROUP BY s.p;
+-- Spilled at work_mem 64kB: the same rows both ways (EXCEPT ALL = 0), and
+-- temporary files for the batches.
+SET work_mem = '64kB';
+SELECT temp_files AS files_before, temp_bytes AS bytes_before
+FROM pg_stat_database WHERE datname = current_database() \gset
+SELECT 'full' AS shape, count(*) FROM (
+    SELECT p, q FROM mem_full EXCEPT ALL SELECT a.p, b.q FROM a FULL JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2
+    UNION ALL
+    SELECT a.p, b.q FROM a FULL JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2 EXCEPT ALL SELECT p, q FROM mem_full) AS d
+UNION ALL
+SELECT 'rev', count(*) FROM (
+    SELECT q, p FROM mem_rev EXCEPT ALL SELECT b.q, a.p FROM b FULL JOIN a ON a.k1 = b.k1 AND a.k2 = b.k2
+    UNION ALL
+    SELECT b.q, a.p FROM b FULL JOIN a ON a.k1 = b.k1 AND a.k2 = b.k2 EXCEPT ALL SELECT q, p FROM mem_rev) AS d
+UNION ALL
+SELECT 'inner', count(*) FROM (
+    SELECT k1, n FROM mem_inner EXCEPT ALL SELECT a.k1, count(*) FROM a JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2 GROUP BY a.k1
+    UNION ALL
+    SELECT a.k1, count(*) FROM a JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2 GROUP BY a.k1 EXCEPT ALL SELECT k1, n FROM mem_inner) AS d
+UNION ALL
+SELECT 'left', count(*) FROM (
+    SELECT p, n FROM mem_left EXCEPT ALL SELECT s.p, count(*) FROM s LEFT JOIN b ON s.k1 = b.k1 AND s.k2 = b.k2 GROUP BY s.p
+    UNION ALL
+    SELECT s.p, count(*) FROM s LEFT JOIN b ON s.k1 = b.k1 AND s.k2 = b.k2 GROUP BY s.p EXCEPT ALL SELECT p, n FROM mem_left) AS d;
+shape|count
+full|0
+rev|0
+inner|0
+left|0
+(4 rows)
+SELECT temp_files - :files_before > 0 AS spilled, temp_bytes - :bytes_before > 0 AS more_bytes
+FROM pg_stat_database WHERE datname = current_database();
+spilled|more_bytes
+t|t
+(1 row)
+-- Every shape spilled: its node reports more than one batch, the resident
+-- table's peak, the batches split again and the temporary I/O. A join that
+-- stayed in memory reports none of it.
+EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF, BUFFERS, SUMMARY OFF)
+SELECT count(*) FROM a FULL JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2;
+QUERY PLAN
+[{"Plan":{"Actual Loops":1,"Actual Rows":1.0,"Node Type":"Aggregate","Partial Mode":"Simple","Plans":[{"Actual Loops":1,"Actual Rows":5429.0,"Hash Batches":8,"Hash Batches Resident":1,"Hash Cond":"((a.k1 = b.k1) AND (a.k2 = b.k2))","Hash Memory Usage":140,"Hash Skew Keys":0,"Join Type":"Full","Node Type":"Hash Join","Parent Relationship":"Outer","Plans":[{"Actual Loops":1,"Actual Rows":3000.0,"Alias":"a","Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"a"},{"Actual Loops":1,"Actual Rows":2000.0,"Node Type":"Hash","Parent Relationship":"Inner","Plans":[{"Actual Loops":1,"Actual Rows":2000.0,"Alias":"b","Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"b"}]}],"Temp Read Blocks":95,"Temp Written Blocks":57}],"Shared Read Blocks":0,"Strategy":"Plain"}}]
+(1 row)
+EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) FROM b FULL JOIN a ON a.k1 = b.k1 AND a.k2 = b.k2;
+QUERY PLAN
+[{"Plan":{"Actual Loops":1,"Actual Rows":1.0,"Node Type":"Aggregate","Partial Mode":"Simple","Plans":[{"Actual Loops":1,"Actual Rows":5429.0,"Hash Batches":8,"Hash Batches Resident":1,"Hash Cond":"((a.k1 = b.k1) AND (a.k2 = b.k2))","Hash Memory Usage":140,"Hash Skew Keys":0,"Join Type":"Full","Node Type":"Hash Join","Parent Relationship":"Outer","Plans":[{"Actual Loops":1,"Actual Rows":3000.0,"Alias":"a","Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"a"},{"Actual Loops":1,"Actual Rows":2000.0,"Node Type":"Hash","Parent Relationship":"Inner","Plans":[{"Actual Loops":1,"Actual Rows":2000.0,"Alias":"b","Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"b"}]}]}],"Strategy":"Plain"}}]
+(1 row)
+EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) FROM a JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2 GROUP BY a.k1;
+QUERY PLAN
+[{"Plan":{"Actual Loops":1,"Actual Rows":300.0,"Group Key":["a.k1"],"Node Type":"Aggregate","Partial Mode":"Simple","Plans":[{"Actual Loops":1,"Actual Rows":2858.0,"Node Type":"Sort","Parent Relationship":"Outer","Plans":[{"Actual Loops":1,"Actual Rows":2858.0,"Hash Batches":8,"Hash Batches Resident":1,"Hash Cond":"((a.k1 = b.k1) AND (a.k2 = b.k2))","Hash Memory Usage":140,"Hash Skew Keys":0,"Join Type":"Inner","Node Type":"Hash Join","Parent Relationship":"Outer","Plans":[{"Actual Loops":1,"Actual Rows":3000.0,"Alias":"a","Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"a"},{"Actual Loops":1,"Actual Rows":2000.0,"Node Type":"Hash","Parent Relationship":"Inner","Plans":[{"Actual Loops":1,"Actual Rows":2000.0,"Alias":"b","Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"b"}]}]}],"Sort Key":["a.k1"],"Sort Method":"external merge","Sort Space Type":"Disk","Sort Space Used":93}],"Strategy":"Sorted"}}]
+(1 row)
+EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) FROM s LEFT JOIN b ON s.k1 = b.k1 AND s.k2 = b.k2 GROUP BY s.k1;
+QUERY PLAN
+[{"Plan":{"Actual Loops":1,"Actual Rows":1500.0,"Group Key":["s.k1"],"Node Type":"Aggregate","Partial Mode":"Simple","Plans":[{"Actual Loops":1,"Actual Rows":1840.0,"Node Type":"Sort","Parent Relationship":"Outer","Plans":[{"Actual Loops":1,"Actual Rows":1840.0,"Hash Batches":4,"Hash Batches Resident":1,"Hash Cond":"((b.k1 = s.k1) AND (b.k2 = s.k2))","Hash Memory Usage":140,"Hash Skew Keys":0,"Join Type":"Right","Node Type":"Hash Join","Parent Relationship":"Outer","Plans":[{"Actual Loops":1,"Actual Rows":2000.0,"Alias":"b","Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"b"},{"Actual Loops":1,"Actual Rows":1500.0,"Node Type":"Hash","Parent Relationship":"Inner","Plans":[{"Actual Loops":1,"Actual Rows":1500.0,"Alias":"s","Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"s"}]}]}],"Sort Key":["s.k1"],"Sort Method":"external merge","Sort Space Type":"Disk","Sort Space Used":60}],"Strategy":"Sorted"}}]
+(1 row)
+RESET work_mem;
+-- In memory the node reports no batches.
+EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) FROM a FULL JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2;
+QUERY PLAN
+[{"Plan":{"Actual Loops":1,"Actual Rows":1.0,"Node Type":"Aggregate","Partial Mode":"Simple","Plans":[{"Actual Loops":1,"Actual Rows":5429.0,"Hash Cond":"((a.k1 = b.k1) AND (a.k2 = b.k2))","Join Type":"Full","Node Type":"Hash Join","Parent Relationship":"Outer","Plans":[{"Actual Loops":1,"Actual Rows":3000.0,"Alias":"a","Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"a"},{"Actual Loops":1,"Actual Rows":2000.0,"Node Type":"Hash","Parent Relationship":"Inner","Plans":[{"Actual Loops":1,"Actual Rows":2000.0,"Alias":"b","Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"b"}]}]}],"Strategy":"Plain"}}]
+(1 row)
+SET work_mem = '64kB';
+-- A key with more rows than a batch holds cannot be split further: the
+-- statement ends with out of memory. PostgreSQL keeps smaller tuples and
+-- completed this one on the reference server; its hash join reports the
+-- same error once a batch of one key no longer fits.
+CREATE TABLE big (k1 int, k2 int, q text);
+INSERT INTO big SELECT 1, 1, 'big' || g FROM generate_series(1, 6000) AS g;
+CREATE TABLE huge (k1 int, k2 int, q text);
+INSERT INTO huge SELECT g % 300, g % 7, 'h' || g FROM generate_series(1, 60000) AS g;
+ANALYZE big;
+ANALYZE huge;
+SELECT count(*) FROM big FULL JOIN huge ON big.k1 = huge.k1 AND big.k2 = huge.k2;
+ERROR:  out of memory
+-- The files are temporary files: temp_file_limit caps them.
+SET temp_file_limit = '100kB';
+SELECT count(*) FROM a FULL JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2;
+ERROR:  temporary file size exceeds "temp_file_limit" (100kB)
+RESET temp_file_limit;
+RESET work_mem;
+SELECT count(*) FROM big FULL JOIN huge ON big.k1 = huge.k1 AND big.k2 = huge.k2;
+count
+233971
+(1 row)
+DROP TABLE a, b, s, big, huge, mem_full, mem_rev, mem_inner, mem_left;

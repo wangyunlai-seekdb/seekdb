@@ -180,6 +180,7 @@ impl<T, I> Path<'_, T, I> {
                     keys: vec![(self.key, b)],
                     widths: (w, self.widths.1),
                     build_left: false,
+                    outer_layout: None,
                 },
                 condition: matches_only(vec![], false),
             };

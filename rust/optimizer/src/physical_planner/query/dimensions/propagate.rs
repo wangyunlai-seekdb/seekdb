@@ -299,6 +299,7 @@ impl Path {
                 keys: vec![(InputSlot(slots[4].len() + keys[0].0), keys[1])],
                 build_left: true,
                 widths: (width, slots[1].len()),
+                outer_layout: None,
             },
             condition: condition(vec![]),
         };

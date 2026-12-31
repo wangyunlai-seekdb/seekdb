@@ -1095,6 +1095,8 @@ struct Step {
     fallbacks: u64,
     // Measured by the hashed aggregate that ran this node, if any.
     hash_agg: Option<executor::HashAggStats>,
+    // Measured by the hybrid hash join that ran this node, if any.
+    hash_join: Option<executor::HashJoinStats>,
     // Temporary-file I/O of this node, for the BUFFERS line.
     temp: Option<executor::SpillStats>,
     // Storage of the materialized definition this node is the plan of: a
@@ -1185,6 +1187,7 @@ impl Plan {
             filter: Vec::new(),
             fallbacks: 0,
             hash_agg: None,
+           hash_join: None,
             temp: None,
             buffer: None,
         });
@@ -1753,9 +1756,12 @@ impl<'a> Description<'a> {
                             if let Operator::Sort { stats, .. } = &mut step.op {
                                 *stats = s.sort.map(SortRun::from);
                             }
-                            // Only a hashed aggregate records batches.
+                            // Hashed aggregates and hash joins record batches.
                             step.hash_agg = s.hash_agg;
-                            step.temp = s.sort.and_then(|sort| sort.spill).or_else(|| s.hash_agg.map(|stats| stats.spill));
+                            step.hash_join = s.hash_join;
+                            step.temp = s.sort.and_then(|sort| sort.spill)
+                                .or_else(|| s.hash_agg.map(|stats| stats.spill))
+                                .or_else(|| s.hash_join.map(|stats| stats.spill));
                             let mut removed = s.rows_removed;
                             if let Operator::Scan {
                                 index: Some(index), ..
@@ -1863,6 +1869,7 @@ impl<'a> Description<'a> {
             runtime: Runtime::NotRequested,
             fallbacks: 0,
             hash_agg: None,
+           hash_join: None,
             temp: None,
             buffer: None,
         });

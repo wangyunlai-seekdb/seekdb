@@ -155,6 +155,7 @@ pub(super) fn reduce<T, I>(
             keys: vec![path.keys],
             widths: (path.width, 1),
             build_left: true,
+            outer_layout: None,
         },
     };
     top.lateral = true;

@@ -319,6 +319,10 @@ impl Plan {
                             stats.batches, stats.peak_kb
                         )
                     }
+                    HashJoin(stats) => format!(
+                        "Hash Join: batches={}/{}  Memory Usage: {}kB  Skew Keys: {}",
+                        stats.batches_resident, stats.batches_total, stats.peak_kb, stats.skew_keys
+                    ),
                     Storage(memory, 0) => format!("Memory: {}kB", memory / 1024),
                     Storage(_, disk) => format!("Disk: {}kB", disk / 1024),
                     Temp(stats) if !self.buffers || !stats.spilled => return,
@@ -436,6 +440,12 @@ impl Plan {
                     HashAgg(stats) => {
                         plan["Hash Batches"] = json!(stats.batches);
                         plan["Peak Memory Usage"] = json!(stats.peak_kb);
+                    }
+                    HashJoin(stats) => {
+                        plan["Hash Batches"] = json!(stats.batches_total);
+                        plan["Hash Batches Resident"] = json!(stats.batches_resident);
+                        plan["Hash Memory Usage"] = json!(stats.peak_kb);
+                        plan["Hash Skew Keys"] = json!(stats.skew_keys);
                     }
                     Storage(memory, 0) => plan["Memory Usage"] = json!(memory / 1024),
                     Storage(_, disk) => plan["Disk Usage"] = json!(disk / 1024),

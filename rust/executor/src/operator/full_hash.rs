@@ -14,8 +14,8 @@
 
 //! Outer joins must keep a match bit per build row, including duplicate keys.
 //! Preserve logical output positions independently of the physical build side.
-use crate::operator::query::{Pull, Run};
 use crate::operator::memory::{row_bytes, MemoryBudget};
+use crate::operator::query::{Pull, Run};
 use crate::operator::{ExecContext, MemoryLimit, ReadInterruption};
 use physical_expr::{Error, InputSlot};
 use std::num::NonZeroUsize;
@@ -88,7 +88,8 @@ impl IntChains {
 
 // A chain entry holds only a bucket fingerprint. The join keys can
 // have more bits than the fingerprint, even for one integer column.
-fn key(row: &[ScalarValue], slots: &[(InputSlot, InputSlot)], left: bool) -> Result<Option<i32>, Error> {
+/// The chain fingerprint of a row's join keys, `None` for a NULL key.
+pub(super) fn key(row: &[ScalarValue], slots: &[(InputSlot, InputSlot)], left: bool) -> Result<Option<i32>, Error> {
     let mut hash = 0i32;
     for &(l, r) in slots {
         let slot = if left { l } else { r };
@@ -119,7 +120,7 @@ fn key(row: &[ScalarValue], slots: &[(InputSlot, InputSlot)], left: bool) -> Res
     Ok(Some(hash))
 }
 
-fn equal_keys(left: &Row, right: &Row, slots: &[(InputSlot, InputSlot)]) -> Result<bool, Error> {
+pub(super) fn equal_keys(left: &Row, right: &Row, slots: &[(InputSlot, InputSlot)]) -> Result<bool, Error> {
     for &(l, r) in slots {
         let a = left.get(l.0).ok_or(Error::MissingInput)?;
         let b = right.get(r.0).ok_or(Error::MissingInput)?;
@@ -137,46 +138,16 @@ fn equal_keys(left: &Row, right: &Row, slots: &[(InputSlot, InputSlot)]) -> Resu
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute<E>(
-    left: &mut Pull<'_, E>,
-    mut right: impl FnMut() -> Result<Option<Row>, E>,
-    slots: &[(InputSlot, InputSlot)],
-    widths: (usize, usize),
-    build_left: bool,
-    output: physical_plan::JoinOutput,
-    preserve_right: bool,
-    emit_build_once: bool,
-    built: impl FnOnce(usize),
-    control: ExecContext<'_>,
-    budget: &MemoryBudget,
-    run: &mut Run<'_, E>,
-    mut accept: impl FnMut(&[ScalarValue]) -> Result<bool, E>,
-) -> Result<(), E>
-where
-    E: From<Error> + From<MemoryLimit> + From<ReadInterruption>,
-{
-    let mut next_left = || match left(NonZeroUsize::MIN)? {
-        Some(mut rows) if rows.len() == 1 => Ok::<_, E>(rows.pop()),
-        None => Ok(None),
-        _ => Err(Error::InvalidRow.into()),
-    };
-    let mut state = ProbeState::build(
-        || if build_left { next_left() } else { right() }, slots, build_left, control, budget,
-    )?;
-    built(state.rows.len());
-    run(&mut |limit| state.pull(
-        || if build_left { right() } else { next_left() }, slots, widths, build_left,
-        output, preserve_right, emit_build_once, control, limit, &mut accept,
-    ))
-}
-
 /// A suspended hash join retains the build table and one probe. The link
 /// resumes inside a duplicate-key chain, then walks unmatched buckets.
+///
+/// The hybrid hash join (`hash_join`) builds one table per batch from
+/// rows it hands over, asks how much a table retains, and takes its rows
+/// back to move them to a batch file; `pull` is the same in every case.
 pub(super) struct ProbeState {
     rows: Vec<(Option<i32>, Row, bool)>,
     chains: IntChains,
-    _saved: crate::operator::memory::Reservation,
+    saved: crate::operator::memory::Reservation,
     held: crate::operator::memory::Reservation,
     current: Option<(Option<i32>, Row)>,
     link: Option<usize>,
@@ -186,28 +157,44 @@ pub(super) struct ProbeState {
 }
 
 impl ProbeState {
-    pub(super) fn build<E>(
-        mut build: impl FnMut() -> Result<Option<Row>, E>,
-        slots: &[(InputSlot, InputSlot)], build_left: bool,
-        control: ExecContext<'_>, budget: &MemoryBudget,
-    ) -> Result<Self, E>
-    where E: From<Error> + From<MemoryLimit> + From<ReadInterruption> {
-        let mut saved = budget.reserve();
-        let mut rows = Vec::new();
-        while let Some(row) = build()? {
-            control.check()?;
-            let old = rows.capacity();
-            rows.try_reserve(1).map_err(|_| MemoryLimit)?;
-            saved.grow((rows.capacity() - old) * size_of::<(Option<i32>, Row, bool)>())?;
-            saved.grow(row_bytes(&row))?;
-            rows.push((key(&row, slots, build_left)?, row, false));
+    /// An empty table that `push` fills a batch at a time.
+    pub(super) fn empty(budget: &MemoryBudget) -> Self {
+        Self {
+            rows: Vec::new(), chains: IntChains::build(std::iter::empty()), saved: budget.reserve(),
+            held: budget.reserve(), current: None, link: None, matched: false, draining: false, bucket: 0,
         }
-        saved.grow(IntChains::bytes(rows.len()))?;
-        let chains = IntChains::build(rows.iter().map(|r| r.0));
-        Ok(Self {
-            rows, chains, _saved: saved, held: budget.reserve(), current: None,
-            link: None, matched: false, draining: false, bucket: 0,
-        })
+    }
+
+    /// Add one build row; the chains are built by `finish`.
+    pub(super) fn push(&mut self, row: Row, slots: &[(InputSlot, InputSlot)], build_left: bool) -> Result<(), Error> {
+        let old = self.rows.capacity();
+        self.rows.try_reserve(1).map_err(|_| Error::SpillMemory)?;
+        self.saved.grow((self.rows.capacity() - old) * size_of::<(Option<i32>, Row, bool)>()).map_err(|_| Error::SpillMemory)?;
+        self.saved.grow(row_bytes(&row)).map_err(|_| Error::SpillMemory)?;
+        self.rows.push((key(&row, slots, build_left)?, row, false));
+        Ok(())
+    }
+
+    /// Index the pushed rows.
+    pub(super) fn finish(&mut self, budget: &MemoryBudget) -> Result<(), Error> {
+        self.saved.grow(IntChains::bytes(self.rows.len())).map_err(|_| Error::SpillMemory)?;
+        self.chains = IntChains::build(self.rows.iter().map(|r| r.0));
+        self.held = budget.reserve();
+        Ok(())
+    }
+
+    /// Bytes the table retains now, chains included as they will be built.
+    pub(super) fn bytes(&self) -> usize {
+        self.saved.bytes().saturating_add(IntChains::bytes(self.rows.len()))
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Hand the rows back, to write them to a batch file.
+    pub(super) fn into_rows(self) -> Vec<(Option<i32>, Row, bool)> {
+        self.rows
     }
 
     pub(super) fn pull<E>(
@@ -215,7 +202,7 @@ impl ProbeState {
         slots: &[(InputSlot, InputSlot)], widths: (usize, usize), build_left: bool,
         output: physical_plan::JoinOutput, preserve_right: bool, emit_build_once: bool,
         control: ExecContext<'_>, limit: NonZeroUsize,
-        mut accept: impl FnMut(&[ScalarValue]) -> Result<bool, E>,
+        accept: &mut dyn FnMut(&[ScalarValue]) -> Result<bool, E>,
     ) -> Result<Option<Vec<Row>>, E>
     where E: From<Error> + From<MemoryLimit> + From<ReadInterruption> {
         let Self { rows, chains, held, current, link, matched, draining, bucket, .. } = self;

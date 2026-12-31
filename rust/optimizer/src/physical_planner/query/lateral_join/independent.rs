@@ -203,6 +203,7 @@ pub(in super::super) fn apply<C: PlanCatalog>(
                 keys: vec![(a, b)],
                 widths,
                 build_left: n < m,
+                outer_layout: None,
             },
             condition: JoinCondition {
                 reuse: InnerReuse::Scan,
@@ -236,6 +237,7 @@ pub(in super::super) fn apply<C: PlanCatalog>(
             keys: vec![(l, InputSlot(r.0 - width))],
             widths: (width, keep),
             build_left: false,
+            outer_layout: None,
         },
         condition: JoinCondition {
             reuse: InnerReuse::Scan,

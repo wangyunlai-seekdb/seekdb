@@ -622,7 +622,14 @@ fn instantiate_node<R: StatementReader>(
                     JoinMethod::Hash { .. } if !reusable => (storage, None),
                     JoinMethod::Hash { outer, inner } =>
                         (storage.with_lookup(reader, outer, *inner, control, memory, node)?, None),
-                    JoinMethod::HashPairs { keys, widths, .. } | JoinMethod::HashRightSemi { keys, widths } => {
+                    JoinMethod::HashPairs { keys, widths, .. }
+                    | JoinMethod::HashRightSemi { keys, widths, .. } => {
+                        // Only `HashPairs` carries its outer layout; a right
+                        // semi join therefore always runs in memory.
+                        let outer_layout = match &method {
+                            JoinMethod::HashPairs { outer_layout, .. } => outer_layout.as_deref(),
+                            _ => None,
+                        };
                         let build_left = matches!(method,JoinMethod::HashPairs{build_left:true,..});
                         // A semi join emits the hashed candidate row only on its first match.
                         let semi = matches!(method,JoinMethod::HashRightSemi{..})
@@ -633,21 +640,49 @@ fn instantiate_node<R: StatementReader>(
                         // child. Count cursor reads, including a first empty read.
                         let mut probe = control.metrics.filter(|_| build_left)
                             .map(|_| crate::operator::ProbeStats::default());
-                        crate::operator::full_hash::execute(child, || {
-                            let row = cursor.advance()?;
-                            if let Some(stats) = &mut probe {
-                                stats.loops = 1;
-                                stats.rows += u64::from(row.is_some());
+                        let join = crate::operator::hash_join::JoinSpec {
+                            slots: keys.clone(), widths: *widths, build_left, output: condition.output,
+                            preserve_right: condition.left_nulls.is_some(), emit_build_once: semi,
+                        };
+                        // The inner side's rows leave the cursor one at a time;
+                        // the join pulls them in batches like the outer child.
+                        let inner = |max: std::num::NonZeroUsize| -> Result<Option<Vec<Vec<ScalarValue>>>, R::Error> {
+                            let mut rows = Vec::new();
+                            while rows.len() < max.get() {
+                                let Some(row) = cursor.advance()? else { break };
+                                if let Some(stats) = &mut probe {
+                                    stats.loops = 1;
+                                    stats.rows += 1;
+                                }
+                                rows.push(row.into_row_values(layout).map_err(|e| R::Error::from(Error::from(e)))?);
                             }
-                            row.map(|row| row.into_row_values(layout)
-                                .map_err(|e| R::Error::from(Error::from(e)))).transpose()
-                        }, keys, *widths, build_left, condition.output, condition.left_nulls.is_some(), semi,
-                        |stored| {
+                            Ok((!rows.is_empty()).then_some(rows))
+                        };
+                        let built = |stored: usize| {
                             if let Some(metrics) = control.metrics {
                                 metrics.record_build(node, stored as u64, Some(stored));
                             }
-                        }, control, memory, run,
-                        |row| qualify(row, condition, inputs, eval, reader, control, memory, &mut state))?;
+                        };
+                        let hashed = |stats: crate::operator::HashJoinStats| {
+                            if let Some(metrics) = control.metrics {
+                                metrics.record_hash_join(node, stats);
+                            }
+                        };
+                        let mut accept = |row: &[ScalarValue]| {
+                            qualify(row, condition, inputs, eval, reader, control, memory, &mut state)
+                        };
+                        let outer_layout = outer_layout.as_deref();
+                        if build_left {
+                            crate::operator::hash_join::execute(
+                                join, |max| child(max), inner, (outer_layout, Some(layout)), built, hashed,
+                                control, memory, run, &mut accept,
+                            )?;
+                        } else {
+                            crate::operator::hash_join::execute(
+                                join, inner, |max| child(max), (Some(layout), outer_layout), built, hashed,
+                                control, memory, run, &mut accept,
+                            )?;
+                        }
                         if let (Some(metrics), Some(probe)) = (control.metrics, probe) {
                             metrics.record_probes(node, probe);
                         }

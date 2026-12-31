@@ -231,6 +231,7 @@ impl Request {
                         keys: tests.clone(),
                         widths: (x, y),
                         build_left: n < p,
+                        outer_layout: None,
                     },
                 };
                 let join = hash(

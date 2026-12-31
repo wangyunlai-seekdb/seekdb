@@ -201,6 +201,7 @@ pub(in super::super::super) fn apply<C: PlanCatalog>(
                 keys: vec![(*i, *j)],
                 widths: (x, r.len()),
                 build_left: n / 3. < m,
+                outer_layout: None,
             },
             condition: JoinCondition {
                 output: JoinOutput::Matches,

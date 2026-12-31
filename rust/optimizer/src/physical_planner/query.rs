@@ -104,10 +104,18 @@ struct Input<T, I> {
 
 impl<T, I> Input<T, I> {
     fn append_columns(&self, output: &mut Vec<sql_types::ColumnDesc>) -> Result<(), Unsupported> {
-        match &self.source {
+        Self::columns_of(&self.source, &self.columns, &self.slots, output)
+    }
+
+    /// The same for the parts of an input whose `origin` was moved out.
+    fn columns_of(
+        source: &Inner<T, I>, columns: &[catalog_types::Column], slots: &[u64],
+        output: &mut Vec<sql_types::ColumnDesc>,
+    ) -> Result<(), Unsupported> {
+        match source {
             Inner::Table(_) => {
-                for id in &self.slots {
-                    let column = self.columns.iter().find(|c| c.id == *id).ok_or(Unsupported)?;
+                for id in slots {
+                    let column = columns.iter().find(|c| c.id == *id).ok_or(Unsupported)?;
                     output.push(column.column_type.clone());
                 }
             }
@@ -782,6 +790,11 @@ fn join_tree<C: PlanCatalog>(
     } else { None };
     let covering = cover_key.filter(|&(key, payload)| !catalog.seqscan_enabled()
         || first_rows.is_some_and(|n| scan_cost::prefer_covering(n, payload, &outer.columns, &[key])));
+    // Declared columns of the left side so far, for the hash joins that
+    // spill it (`JoinMethod::HashPairs::outer_layout`); unknown once a
+    // rewrite replaced the left with a projection of its own.
+    let mut left_columns = Vec::new();
+    let mut left_known = outer.append_columns(&mut left_columns).is_ok();
     let mut root = outer_node(outer.source);
     slots.push(outer.slots);
     let mut origins = vec![outer.origin];
@@ -1112,6 +1125,7 @@ fn join_tree<C: PlanCatalog>(
             root = joined;
             slots.push(fields);
             origins.push(origin);
+            left_known = false;
             continue;
         }
         if let Some(request) = &request {
@@ -1182,6 +1196,7 @@ fn join_tree<C: PlanCatalog>(
             }
             Some(JoinMethod::HashPairs {
                 keys, build_left, widths: (slots[base].len(), inner.slots.len()),
+                outer_layout: None,
             })
         };
         let mut method = ordered.or_else(|| hash_build.and_then(|left| hash_pairs(left, false)));
@@ -1214,6 +1229,7 @@ fn join_tree<C: PlanCatalog>(
                     JoinMethod::HashPairs {
                         keys: vec![(probe, key)], build_left: true,
                         widths: (width, inputs[1..].iter().map(Vec::len).sum()),
+                        outer_layout: None,
                     }
                 } else {
                     JoinMethod::Hash { outer: vec![probe], inner: key }
@@ -1229,6 +1245,7 @@ fn join_tree<C: PlanCatalog>(
                 method = Some(JoinMethod::HashPairs {
                     keys: vec![pair], build_left: true,
                     widths: (slots[0].len(), inner.slots.len()),
+                    outer_layout: None,
                 });
             }
         }
@@ -1282,6 +1299,7 @@ fn join_tree<C: PlanCatalog>(
                         method = Some(JoinMethod::HashPairs {
                             keys: vec![(outer_slots[0], inner)], build_left: true,
                             widths: (slots[0].len(), inner_width),
+                            outer_layout: None,
                         });
                     } else if widen || methods.hash && !prefer_merge && !sort_shared
                         && !(work && !fixed_spool && methods.merge) {
@@ -1399,6 +1417,10 @@ fn join_tree<C: PlanCatalog>(
         {
             inner.append_columns(&mut build_columns)?;
         }
+        // Declared columns of the right side, before its slots and origin
+        // move into the join's; a hash join that spills needs them.
+        let mut right_columns = Vec::new();
+        let right_known = inner.append_columns(&mut right_columns).is_ok();
         if let Some((child_slots, child_origins)) = subtree {
             slots.extend(child_slots);
             if !anti { origins.extend(child_origins); }
@@ -1449,7 +1471,9 @@ fn join_tree<C: PlanCatalog>(
                     if matches!(&p.root,Operator::Projection{input,..}
                         if matches!(**input, Operator::ScalarApply{..})));
                 method=Some(JoinMethod::HashPairs{keys:vec![(probe,key)],build_left,
-                    widths:(slots[0].len(),slots[1].len())});
+                    widths:(slots[0].len(),slots[1].len()),
+                        outer_layout: None,
+                    });
             }
         }
         // A projected outer parameter over OneRow has exactly one
@@ -1465,6 +1489,7 @@ fn join_tree<C: PlanCatalog>(
             if let Some(pair) = reduce::subtree_key(&conditions, width, &mut bindings) {
                 method = Some(JoinMethod::HashPairs {
                     keys:vec![pair], build_left:true, widths:(width,slots[prefix].len()),
+                    outer_layout: None,
                 });
             }
         }
@@ -1477,6 +1502,7 @@ fn join_tree<C: PlanCatalog>(
                     method = reduce::subtree_key(&conditions[i..=i], width, &mut bindings)
                         .map(|pair| JoinMethod::HashPairs {
                             keys: vec![pair], build_left: false, widths: (width, slots[prefix].len()),
+                            outer_layout: None,
                         });
                 }
             }
@@ -1486,6 +1512,7 @@ fn join_tree<C: PlanCatalog>(
                 if let Some(pair) = reduce::subtree_key(&conditions, slots[base].len(), &mut bindings) {
                     method = Some(JoinMethod::HashPairs {
                         keys: vec![pair], build_left: false, widths: (slots[base].len(), slots[prefix].len()),
+                        outer_layout: None,
                     });
                 }
             }
@@ -1501,6 +1528,7 @@ fn join_tree<C: PlanCatalog>(
                 if let Some(pair) = reduce::subtree_key(&conditions, slots[0].len(), &mut bindings) {
                     method = Some(JoinMethod::HashPairs {
                         keys: vec![pair], build_left: false, widths: (slots[0].len(), slots[1].len()),
+                        outer_layout: None,
                     });
                 }
             }
@@ -1531,6 +1559,7 @@ fn join_tree<C: PlanCatalog>(
                     method = Some(JoinMethod::HashPairs {
                         keys: vec![(*key, *inner)], build_left: true,
                         widths: (width, slots[prefix].len()),
+                        outer_layout: None,
                     });
                 }
             }
@@ -1565,17 +1594,20 @@ fn join_tree<C: PlanCatalog>(
         {
             if let Some(expressions) = product::lateral_row(&inner.source,width) {
                 root=Operator::Projection {input:Box::new(root),expressions};
+                left_known = false;
                 continue;
             }
         }
         if unconditional_left {
             if let Some(expressions) = reduce::singleton_prefix(&root, &inner.source) {
                 root = Operator::Projection { input: Box::new(outer_node(inner.source)), expressions };
+                left_known = false;
                 continue;
             }
             if reduce::empty_result(&root) {
                 if let Some(expressions) = reduce::append_constants(&inner.source, width) {
                     root = Operator::Projection { input: Box::new(root), expressions };
+                    left_known = false;
                     continue;
                 }
             }
@@ -1592,6 +1624,7 @@ fn join_tree<C: PlanCatalog>(
                 if !predicates.is_empty() {
                     root = Operator::Filter { input: Box::new(root), predicates: physical_expr::ExpressionGroup::predicates(predicates)};
                 }
+                left_known = false;
                 continue;
             }
         }
@@ -1714,6 +1747,11 @@ fn join_tree<C: PlanCatalog>(
             parent_width: parents.iter().flat_map(|scope| scope.iter()).map(Vec::len).sum::<usize>()
                 + if external { preceding.iter().map(Vec::len).sum() } else {0},
         };
+        // A hash join that may spill the outer rows encodes them with their
+        // declared columns, known when both sides were appended so far.
+        let outer_layout = (left_known && right_known)
+            .then(|| std::sync::Arc::new(sql_types::RowLayout::new(left_columns.clone())));
+        let method = method.map(|method| method.with_outer_layout(outer_layout));
         root = match (inner.source, index_probe) {
             (Inner::Table(table), Some((index, outer_slot))) =>
                 Operator::IndexNestedLoopJoin(IndexNestedLoopJoin {
@@ -1724,6 +1762,13 @@ fn join_tree<C: PlanCatalog>(
                 method: method.unwrap_or(JoinMethod::NestedLoop { probe }),
             },
         };
+        // An anti join outputs the left row alone; every other kind the
+        // two sides, which is what the next hash join's rows look like.
+        if left_known && right_known && !anti {
+            left_columns.extend(right_columns);
+        } else {
+            left_known = false;
+        }
         if binary && parents.is_empty() && kind == query::JoinKind::Inner && methods.hash
             && !first_row && !lateral && !grouped && catalog.index_scans_enabled() {
             lateral_join::probe_hash::apply(catalog, &mut root, &slots, &inner.columns, filters)?;

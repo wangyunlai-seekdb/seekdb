@@ -373,6 +373,7 @@ impl Path {
                 keys: vec![(InputSlot(x), InputSlot(y))],
                 build_left,
                 widths: (l.len(), r.len()),
+                outer_layout: None,
             },
             condition: JoinCondition {
                 reuse: InnerReuse::Scan,
@@ -497,6 +498,7 @@ impl Path {
                         keys: vec![(InputSlot(probe), InputSlot(b))],
                         build_left: false,
                         widths: (width, n),
+                        outer_layout: None,
                     },
                     condition: JoinCondition {
                         reuse: InnerReuse::Scan,

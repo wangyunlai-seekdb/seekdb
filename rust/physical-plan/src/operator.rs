@@ -363,7 +363,14 @@ pub enum JoinMethod {
     NestedLoop { probe: Option<InputSlot> },
     Hash { outer: Vec<InputSlot>, inner: InputSlot },
     RecordHash { outer: RecordKey, inner: RecordKey },
-    HashPairs { keys: Vec<(InputSlot, InputSlot)>, build_left: bool, widths: (usize, usize) },
+    HashPairs {
+        keys: Vec<(InputSlot, InputSlot)>,
+        build_left: bool,
+        widths: (usize, usize),
+        /// Declared columns of the outer input, which the hybrid hash
+        /// join encodes its batch files with once either side spills.
+        outer_layout: Option<Arc<RowLayout>>,
+    },
     Merge { keys: Vec<(InputSlot, InputSlot)> },
     /// Merge on descending keys with NULLs first on both inputs.
     MergeDescending { keys: Vec<(InputSlot, InputSlot)> },
@@ -383,6 +390,19 @@ pub enum JoinMethod {
     MergeFromRight { keys: Vec<(InputSlot, InputSlot)> },
     /// Full merge driven by an ordered right input. Both sides are sorted.
     OrderedFull { keys: Vec<(InputSlot, InputSlot)>, descending: Vec<bool> },
+}
+
+impl JoinMethod {
+    /// The same method, spilling the outer rows of a hash join in `layout`
+    /// when it is one that keeps batches; other methods are returned as
+    /// they are, and `None` keeps a hash join in memory.
+    pub fn with_outer_layout(self, layout: Option<Arc<RowLayout>>) -> Self {
+        match self {
+            Self::HashPairs { keys, build_left, widths, .. } =>
+                Self::HashPairs { keys, build_left, widths, outer_layout: layout },
+            other => other,
+        }
+    }
 }
 
 pub struct JoinCondition<T, I> {

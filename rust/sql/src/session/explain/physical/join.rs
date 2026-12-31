@@ -360,6 +360,7 @@ impl<'a> Description<'a> {
                         keys,
                         build_left,
                         widths,
+                        ..
                     } if *widths == (left.slots.len(), right.slots.len()) => {
                         (keys.clone(), *build_left)
                     }
