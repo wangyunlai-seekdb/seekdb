@@ -103,41 +103,64 @@ impl Session {
     }
 
 
-    /// Classify only after resolving functions. A NOT MATERIALIZED request
-    /// cannot override a volatile expression or a locking SELECT.
+    /// Classify only after resolving functions. PostgreSQL 12+: a NOT
+    /// MATERIALIZED definition is evaluated at every reference, whatever it
+    /// computes: the parser copies it there before binding gives each copy
+    /// its own scan handle. A definition read once is evaluated where the
+    /// optimizer inlines it, unless it has side effects, which PostgreSQL
+    /// materializes instead. The other definitions follow the default rules.
     pub(in crate::session) fn read_cte_policy(
         &self, query: QuerySource<'_>, types: Parameters<'_>,
     ) -> error::Result<Option<parser::Node>> {
         use crate::select::{analyze_select, SelectPurpose};
-        let clause = query.node.with_clause();
-        let mut defs = clause.definitions();
-        let Some(def) = defs.next() else {
-            let Some(lifted) = query.node.lift_shared_definitions() else { return Ok(None) };
-            // Lifting a WITH definition into a command would eagerly execute
-            // a materialized input whose only consumers are dead sublinks.
+        if query.node.with_clause().definitions().next().is_some() {
+            return self.cte_policy(query, types);
+        }
+        // The body's only WITH clause sits in a derived table it reads
+        // once; lift it, unless its only consumers are dead sublinks that
+        // would otherwise execute a materialized input eagerly.
+        let Some(lifted) = query.node.lift_shared_definitions() else { return Ok(None) };
+        let access = self.read_access()?;
+        if let Ok(mut analyzed) = analyze_select(access.resolver()?, b"", query,
+            SelectPurpose::Execute(types), || Ok(&access))
+        {
+            if optimizer::prune_scalar_outputs(&mut analyzed.query, &mut Vec::new()).is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(self.cte_policy(QuerySource { node: &lifted, ..query }, types)?.or(Some(lifted)))
+    }
+
+    /// Materialize the definitions a lazy evaluation would change, then copy
+    /// the NOT MATERIALIZED ones the optimizer would not inline itself, if
+    /// every reference can be reached without capturing a name.
+    fn cte_policy(&self, query: QuerySource<'_>, types: Parameters<'_>) -> error::Result<Option<parser::Node>> {
+        use crate::select::{analyze_select, SelectPurpose};
+        let node = query.node;
+        let single = node.single_read_definitions();
+        let mut forced = Vec::new();
+        if !single.is_empty() {
             let access = self.read_access()?;
-            if let Ok(mut analyzed) = analyze_select(access.resolver()?, b"", query,
-                SelectPurpose::Execute(types), || Ok(&access))
-            {
-                if optimizer::prune_scalar_outputs(&mut analyzed.query, &mut Vec::new()).is_some() {
-                    return Ok(None);
+            let resolver = access.resolver()?;
+            for (index, definition) in node.with_clause().definitions().enumerate() {
+                if !single.contains(&index) || definition.query.as_query().is_none() {
+                    continue;
+                }
+                let part = QuerySource { node: definition.query, ..query };
+                let Ok(analyzed) = analyze_select(resolver, b"", part, SelectPurpose::Execute(types), || Ok(&access))
+                    else { continue };
+                if !analyzed.can_inline_cte() {
+                    forced.push(index);
                 }
             }
-            return Ok(Some(lifted));
-        };
-        if clause.is_recursive() || defs.next().is_some() || def.materialized
-            || query.node.as_query().is_none() || def.query.as_query().is_none()
-            || !def.inline_requested && query.node.requires_cte_materialization()
-        { return Ok(None); }
-        let access = self.read_access()?;
-        let part = QuerySource { node: def.query, ..query };
-        let Ok(analyzed) = analyze_select(access.resolver()?, b"", part, SelectPurpose::Execute(types), || Ok(&access))
-            else { return Ok(None) };
-        if analyzed.can_inline_cte() {
-            Ok(query.node.inline_shared_definition())
-        } else {
-            Ok(query.node.materialize_definition())
         }
+        let forced = node.materialize_definitions(&forced);
+        let node = forced.as_ref().unwrap_or(node);
+        let inlined = node.inlinable_definitions();
+        if inlined.is_empty() {
+            return Ok(forced);
+        }
+        Ok(node.inline_shared_definitions(&inlined).or(forced))
     }
 
     pub(in crate::session) fn execute_writable_query(

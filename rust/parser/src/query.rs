@@ -217,6 +217,7 @@ pub struct CycleClause<'a> {
     pub values: Option<&'a Node>,
 }
 
+#[derive(Clone, Copy)]
 pub struct CommonTable<'a> {
     pub search: Option<SearchClause<'a>>,
     pub cycle: Option<CycleClause<'a>>,
@@ -458,7 +459,7 @@ impl Node {
         let table = source.as_derived_table()?;
         let clause = table.query.with_clause();
         if table.lateral || clause.is_recursive() || !table.query.requires_cte_materialization()
-            || clause.definitions().any(|d| d.query.as_query().is_none() || d.inline_requested)
+            || clause.definitions().any(|d| d.query.as_query().is_none())
         { return None; }
         let mut result = self.copy_subtree();
         let from = result.children.iter_mut().find(|n| n.kind == Kind::FromList)?;
@@ -499,69 +500,123 @@ impl Node {
         result
     }
 
-    /// Keep the same source locations and parameter numbers when a binding
-    /// decision adds a materialization fence.
-    pub fn materialize_definition(&self) -> Option<Self> {
+    /// Positions of the NOT MATERIALIZED definitions to copy at every
+    /// reference: those read more than once, or read once in a clause the
+    /// session materializes anyway, where the optimizer never gets to
+    /// inline them. A definition read once otherwise stays for the
+    /// optimizer's own inlining. A definition whose body reads a table named
+    /// like a later sibling is left alone: its copy would land in the body,
+    /// where the binder resolves that sibling's name first.
+    pub fn inlinable_definitions(&self) -> Vec<usize> {
+        self.definitions_by_reads(true).0
+    }
+
+    /// Positions of the definitions declared neither MATERIALIZED nor NOT
+    /// MATERIALIZED that are read exactly once: candidates for the session
+    /// to materialize when a side effect in them demands it.
+    pub fn single_read_definitions(&self) -> Vec<usize> {
+        self.definitions_by_reads(false).1
+    }
+
+    /// (`inlinable`, `single read`) definition positions; see the callers.
+    fn definitions_by_reads(&self, with_capture_check: bool) -> (Vec<usize>, Vec<usize>) {
+        let clause = self.with_clause();
+        if clause.is_recursive() {
+            return (Vec::new(), Vec::new());
+        }
+        let definitions: Vec<_> = clause.definitions().collect();
+        let materialized = self.requires_cte_materialization();
+        let mut inlined = Vec::new();
+        let mut single = Vec::new();
+        for (index, definition) in definitions.iter().enumerate() {
+            if definition.query.as_query().is_none() {
+                continue;
+            }
+            let name = definition.name.as_text();
+            // Reads of a definition: the body's and those of the
+            // definitions after it, the only ones allowed to name it.
+            let reads = self.cte_inputs().into_iter().filter(|input| *input == name).count()
+                + definitions[index + 1..].iter()
+                    .filter(|later| later.query.cte_inputs().contains(&name))
+                    .count();
+            if definition.inline_requested {
+                if reads >= 2 || (reads == 1 && materialized) {
+                    inlined.push(index);
+                }
+            } else if !definition.materialized && reads == 1 && !materialized {
+                // Only a clause the optimizer plans can evaluate lazily.
+                single.push(index);
+            }
+        }
+        if with_capture_check {
+            inlined.retain(|index| {
+                let tables: Vec<&[u8]> = definitions[*index].query.free_relations().iter().map(|n| n.as_text()).collect();
+                !definitions[*index + 1..].iter().any(|later| tables.contains(&later.name.as_text()))
+            });
+        }
+        (inlined, single)
+    }
+
+    /// Declare each definition in `positions` MATERIALIZED: the same
+    /// statement with the definitions' flag set, for a session that finds a
+    /// side effect the default rule would have evaluated lazily.
+    pub fn materialize_definitions(&self, positions: &[usize]) -> Option<Self> {
+        if positions.is_empty() {
+            return None;
+        }
         let mut node = self.copy_subtree();
-        let clause = node.children.iter_mut().find(|n| n.kind == Kind::WithClause)?;
-        let [definition] = &mut clause.children[..] else { return None };
-        definition.value = 1;
+        let clause = node.children.iter_mut().find(|child| child.kind == Kind::WithClause)?;
+        for index in positions {
+            clause.children.get_mut(*index)?.value = 1;
+        }
         Some(node)
     }
 
-    // A SELECT of literals has no free identifiers that could be captured
-    // at a deeper query level, and no effects that require materialization.
-    fn literal_definition(&self) -> bool {
-        let Some(cte) = self.with_clause().definitions().next() else { return false };
-        cte.query.kind == Kind::Select && cte.query.children.len() == 1
-            && !query_projection(cte.query).is_empty()
-            && query_projection(cte.query).iter().all(|item|
-                crate::expression::is_literal(projection_expression(item).unparenthesized()))
-    }
-
-    /// Copy a safe NOT MATERIALIZED input at each direct reference. Binding
-    /// each copy independently gives self joins separate scan handles. Never
-    /// move a definition into a scope where its table names could be captured.
-    pub fn inline_shared_definition(&self) -> Option<Self> {
-        let mut definitions = self.with_clause().definitions();
-        let cte = definitions.next()?;
-        if definitions.next().is_some() || !cte.inline_requested || self.with_clause().is_recursive()
-            || self.as_query()?.lock().is_some() { return None; }
-        let name = cte.name.as_text();
-        let mut remaining = self.cte_inputs().into_iter().filter(|n| *n == name).count();
-        if remaining < 2 { return None; }
-        let mut node = self.without_with_clause();
-        let nested = self.literal_definition();
-        let mut pending = if nested {
-            vec![&mut node]
-        } else {
-            node.children.iter_mut().find(|n| n.kind == Kind::FromList)?
-                .children.iter_mut().collect()
-        };
-        while let Some(table) = pending.pop() {
-            let Some(relation) = table.table_relation() else {
-                if nested {
-                    // Leave nested WITH visibility and row locks to the binder.
-                    if table.kind == Kind::WithClause || table.as_query().is_some_and(|q| q.lock().is_some()) {
-                        return None;
-                    }
-                    pending.extend(&mut table.children);
-                }
-                continue;
-            };
-            if relation.schema.is_some() || relation.name.as_text() != name { continue; }
-            if table.children[1..].iter().any(|n| n.kind != Kind::TableAlias) { return None; }
-            table.children[0] = cte.query.copy_subtree();
-            if table.children.len() == 1 {
-                table.children.push(Node::new(Kind::TableAlias, vec![cte.name.copy_subtree()]));
-            }
-            if !cte.columns.is_empty() {
-                table.children.push(Node::new(Kind::DerivedColumns,
-                    cte.columns.iter().map(Node::copy_subtree).collect()));
-            }
-            remaining = remaining.checked_sub(1)?;
+    /// Copy each definition in `inlined`, by position in the WITH list, at
+    /// every reference to it: in the body and in the definitions after it,
+    /// the only ones allowed to read it. Binding each copy independently
+    /// gives self joins separate scan handles. A later definition sees the
+    /// copies an earlier one made. The other definitions keep their WITH
+    /// clause. Never move a definition into a scope where its table names
+    /// could be captured: not under a nested WITH clause, a LATERAL item or
+    /// a locking query.
+    pub fn inline_shared_definitions(&self, inlined: &[usize]) -> Option<Self> {
+        let with = self.with_clause().0?;
+        if inlined.is_empty() || self.with_clause().is_recursive() || self.as_query()?.lock().is_some() {
+            return None;
         }
-        (remaining == 0).then_some(node)
+        let position = self.children.iter().position(|child| child.kind == Kind::WithClause)?;
+        let mut node = self.without_with_clause();
+        let mut kept = Vec::new();
+        // (name node, column aliases, body) of each definition copied so
+        // far, its body as rewritten by the copies before it.
+        let mut copied: Vec<(&Node, &[Node], Node)> = Vec::new();
+        let mut remaining = 0usize;
+        for (index, cte) in self.with_clause().definitions().enumerate() {
+            let mut rewritten = with.children[index].copy_subtree();
+            for (name, columns, body) in &copied {
+                remaining += cte_query(&rewritten).cte_inputs().into_iter().filter(|input| *input == name.as_text()).count();
+                inline_references(&mut rewritten.children[2], body, name, columns, &mut remaining)?;
+            }
+            if inlined.contains(&index) {
+                remaining += self.cte_inputs().into_iter().filter(|input| *input == cte.name.as_text()).count();
+                let body = std::mem::replace(&mut rewritten.children[2], Node::missing());
+                inline_references(&mut node, &body, cte.name, cte.columns, &mut remaining)?;
+                copied.push((cte.name, cte.columns, body));
+                continue;
+            }
+            kept.push(rewritten);
+        }
+        if remaining != 0 {
+            return None;
+        }
+        if !kept.is_empty() {
+            let mut clause = with.copy_subtree();
+            clause.children = kept;
+            // Back where the statement's own WITH clause sits.
+            node.children.insert(position.min(node.children.len()), clause);
+        }
+        Some(node)
     }
 
     pub fn without_with_clause(&self) -> Self {
@@ -1319,6 +1374,59 @@ pub(crate) fn cte_columns(cte: &Node) -> &[Node] {
 pub(crate) fn cte_query(cte: &Node) -> &Node {
     &cte.children[2]
 }
+/// Replace each reference to the definition `name` by a copy of its
+/// `body`, as a derived table named after the definition with its column
+/// `aliases`. `remaining` counts the references still to replace; a
+/// reference this walk refuses to reach leaves it non-zero.
+fn inline_references(
+    query: &mut Node, body: &Node, name: &Node, aliases: &[Node], remaining: &mut usize,
+) -> Option<()> {
+    let name_text = name.as_text();
+    // Tables the copy reads: a nested definition named like one of them
+    // would capture it.
+    let tables: Vec<&[u8]> = body.free_relations().iter().map(|node| node.as_text()).collect();
+    let mut pending: Vec<&mut Node> = vec![query];
+    while let Some(table) = pending.pop() {
+        if table.kind == Kind::WithClause {
+            // Walk into a nested WITH clause only when none of its
+            // definitions shadows the name or captures a table of the copy.
+            let shadows = table.children.iter().any(|cte| {
+                let defined = cte_name(cte).as_text();
+                defined == name_text || tables.contains(&defined)
+            });
+            if shadows {
+                return None;
+            }
+            pending.extend(&mut table.children);
+            continue;
+        }
+        if table.as_query().is_some_and(|query| query.lock().is_some()) || table_lateral(table) {
+            // Row locks stay with the binder, and a LATERAL item sees its
+            // siblings' aliases: a copied table name could be captured.
+            return None;
+        }
+        if let Some(relation) = table.table_relation() {
+            if relation.schema.is_some() || relation.name.as_text() != name_text {
+                continue;
+            }
+            if table.children[1..].iter().any(|node| node.kind != Kind::TableAlias) {
+                return None;
+            }
+            table.children[0] = body.copy_subtree();
+            if table.children.len() == 1 {
+                table.children.push(Node::new(Kind::TableAlias, vec![name.copy_subtree()]));
+            }
+            if !aliases.is_empty() {
+                table.children.push(Node::new(Kind::DerivedColumns, aliases.iter().map(Node::copy_subtree).collect()));
+            }
+            *remaining = remaining.checked_sub(1)?;
+            continue;
+        }
+        pending.extend(&mut table.children);
+    }
+    Some(())
+}
+
 pub fn assignment_target(assignment: &Node) -> &Node {
     &assignment.children[0]
 }

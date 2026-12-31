@@ -494,6 +494,8 @@ impl AnalyzedSelect<'_, &crate::rows::Access<'_>> {
 }
 
 impl<C: ReadCatalog> AnalyzedSelect<'_, C> {
+    /// A definition evaluated once may be inlined only without side
+    /// effects; otherwise it is materialized, as PostgreSQL does.
     pub(crate) fn can_inline_cte(&self) -> bool {
         self.views.is_empty() && !self.query.locks_rows() && !self.query.contains_volatile_calls()
     }
