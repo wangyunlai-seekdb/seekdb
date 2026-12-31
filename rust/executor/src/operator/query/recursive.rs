@@ -13,16 +13,13 @@
 // limitations under the License.
 
 //! Breadth-first recursive UNION for a filtered projection of the work table.
+mod queue;
+
 use super::*;
 use physical_expr::PhysicalExpr;
-use std::collections::{HashSet, VecDeque};
+use queue::{WorkQueue, WorkRow};
+use std::collections::HashSet;
 use std::sync::Arc;
-
-struct WorkRow {
-    values: Vec<ScalarValue>,
-    level: i64,
-    probe: Option<i64>,
-}
 
 type Lookup = std::collections::BTreeMap<i64, Vec<Vec<ScalarValue>>>;
 
@@ -57,6 +54,7 @@ where
 pub(super) fn iterate<R: StatementReader>(
     anchor: &mut Pull<'_, R::Error>,
     reader: &R,
+    layout: &RowLayout,
     lookup: Option<(usize, usize)>,
     traversal: Option<&physical_expr::traversal::Traversal>,
     joined: Option<&(usize, R::Table)>,
@@ -80,12 +78,14 @@ pub(super) fn iterate<R: StatementReader>(
     let mut current = Vec::new();
     // One invocation per rescan. Queue the anchor before expanding any
     // row, and put each successor behind all remaining rows of its level.
-    let mut work = VecDeque::<WorkRow>::new();
+    let mut work = WorkQueue::new(layout, memory);
     let mut depth = 0i64;
     let width = expressions.len();
+    if layout.len() != width + traversal.map_or(0, |state| state.width()) {
+        return Err(Error::InvalidProgram.into());
+    }
     let mut seen = HashSet::new();
     let mut retained = memory.reserve();
-    let mut queued = memory.reserve();
     let mut key = Vec::new();
     let mut seeding = true;
     let outer = eval.outer.unwrap_or_default();
@@ -103,30 +103,33 @@ pub(super) fn iterate<R: StatementReader>(
         } else {
             inputs.truncate(outer.len());
             if let (Some((position, _)), Some(table)) = (joined, &base) {
-                // Resume the same scan across pulls. The current work
-                // row stays charged until every match has been consumed.
+                // Resume the same scan across pulls: the current work row
+                // is paired with every match before the next row is taken.
                 if current.is_empty() {
-                    let Some(front) = work.front() else { return Ok(None) };
+                    let Some(level) = work.front()?.map(|row| row.level) else { return Ok(None) };
                     if let Some((key, _)) = lookup {
                         if index.is_none() {
                             let scan = reader.scan(table, ScanBounds::Full)?;
                             index = Some(build_lookup(scan, R::layout(table), key, check, &mut indexed, stats.as_deref_mut())?);
                         }
-                        if ordered_level != Some(front.level) {
+                        if ordered_level != Some(level) {
                             // At a level boundary no successors of this level
-                            // have been queued yet. Keep equal-key peers stable.
-                            ordered_level = Some(front.level);
-                            work.make_contiguous().sort_by_key(|row| row.probe);
+                            // have been queued yet. Keep equal-key peers stable;
+                            // a level on disk is ordered as it reads back.
+                            ordered_level = Some(level);
+                            work.sort_level(level);
                         }
-                        matches = work.front().ok_or(Error::MissingInput)?.probe;
+                    }
+                    let WorkRow { values: row, level, probe } = work.pop_front()?.ok_or(Error::MissingInput)?;
+                    if let Some(sample) = &mut stats { sample.work.rows += 1; }
+                    depth = level.checked_add(1).ok_or(Error::ProgramLimit)?;
+                    if lookup.is_some() {
+                        matches = probe;
                         next_match = 0;
                     } else {
                         cursor = Some(reader.scan(table, ScanBounds::Full)?);
                         if let Some(sample) = &mut stats { sample.base.loops += 1; }
                     }
-                    let WorkRow { values: row, level, .. } = work.pop_front().ok_or(Error::MissingInput)?;
-                    if let Some(sample) = &mut stats { sample.work.rows += 1; }
-                    depth = level.checked_add(1).ok_or(Error::ProgramLimit)?;
                     current = row;
                 }
                 let values = if lookup.is_some() {
@@ -140,7 +143,6 @@ pub(super) fn iterate<R: StatementReader>(
                 };
                 let Some(values) = values else {
                     cursor = None;
-                    queued.release(row_bytes(&current) + size_of::<WorkRow>());
                     current.clear();
                     continue;
                 };
@@ -155,10 +157,9 @@ pub(super) fn iterate<R: StatementReader>(
                     inputs.extend(values);
                 }
             } else {
-                let Some(WorkRow { values: row, level, .. }) = work.pop_front() else { return Ok(None) };
+                let Some(WorkRow { values: row, level, .. }) = work.pop_front()? else { return Ok(None) };
                 depth = level.checked_add(1).ok_or(Error::ProgramLimit)?;
                 if let Some(sample) = &mut stats { sample.work.rows += 1; }
-                queued.release(row_bytes(&row) + size_of::<WorkRow>());
                 current = row;
                 inputs.extend_from_slice(&current[..width]);
             }
@@ -209,13 +210,16 @@ pub(super) fn iterate<R: StatementReader>(
                     None => None,
                 };
                 let values = row.clone();
-                queued.grow(row_bytes(&values) + size_of::<WorkRow>())?;
-                work.push_back(WorkRow { values, level: depth, probe });
+                work.push_back(WorkRow { values, level: depth, probe })?;
             }
             output.push(row);
         }
         if !output.is_empty() {
             return Ok(Some(output));
         }
-    })
+    })?;
+    if let Some(sample) = &mut stats {
+        sample.working_table = work.working_table();
+    }
+    Ok(())
 }

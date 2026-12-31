@@ -624,6 +624,7 @@ impl cte::Visitor for Reader<'_, '_, '_, '_> {
         distinct: bool,
         traversal: &physical_expr::traversal::Traversal,
         result: &crate::rows::CommonRows,
+        working: executor::WorkingTable,
     ) -> error::Result<()> {
         let scope = self
             .scopes
@@ -635,6 +636,7 @@ impl cte::Visitor for Reader<'_, '_, '_, '_> {
                 distinct,
                 traversal,
                 result,
+                working,
                 self.analysis.is_some(),
                 self.verbose,
             )

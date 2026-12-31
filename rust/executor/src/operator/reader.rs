@@ -65,6 +65,38 @@ pub struct RecursiveStats {
     /// Produced by the recursive term before UNION duplicate elimination.
     pub produced: u64,
     pub rejected: u64,
+    /// The frontier queue at its largest, and the temporary file it
+    /// spilled to once it passed `work_mem`.
+    pub working_table: WorkingTable,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct WorkingTable {
+    /// Rows waiting to be expanded at the peak of the recursion.
+    pub rows: u64,
+    /// The most the resident rows retained.
+    pub memory_bytes: usize,
+    /// Bytes of the frontier file when the queue was dropped.
+    pub disk_bytes: u64,
+    pub spill: super::spill::SpillStats,
+}
+
+impl WorkingTable {
+    /// Add the temporary-file I/O of one working table that spilled.
+    pub fn account(&mut self, stats: &super::spill::SpillStats) {
+        self.spill.add(stats);
+        self.spill.spilled |= stats.spilled;
+    }
+
+    /// Fold in a table measured over another pass of the node: the peaks
+    /// compete, the I/O adds.
+    pub fn merge(&mut self, other: &Self) {
+        self.rows = self.rows.max(other.rows);
+        self.memory_bytes = self.memory_bytes.max(other.memory_bytes);
+        self.disk_bytes = self.disk_bytes.max(other.disk_bytes);
+        self.spill.add(&other.spill);
+        self.spill.spilled |= other.spill.spilled;
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -359,6 +391,7 @@ impl PlanMetrics {
         total.base.rows += sample.base.rows;
         total.produced += sample.produced;
         total.rejected += sample.rejected;
+        total.working_table.merge(&sample.working_table);
     }
 
     pub fn recursive<T, I>(&self, node: &physical_plan::Operator<T, I>) -> Option<RecursiveStats> {

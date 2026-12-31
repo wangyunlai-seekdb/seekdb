@@ -469,13 +469,13 @@ fn instantiate_node<R: StatementReader>(
         | Operator::OneRow | Operator::Values { .. } | Operator::ScalarSubquery { .. }
         | Operator::Filter { .. } | Operator::Projection { .. } | Operator::Limit { .. }
             => unreachable!("streaming operator handled by OperatorState"),
-        Operator::Recursive { input, lookup, traversal, joined, distinct, predicates, expressions, parent_width } => {
+        Operator::Recursive { input, lookup, traversal, layout, joined, distinct, predicates, expressions, parent_width } => {
             if eval.outer.unwrap_or_default().len() != *parent_width {
                 return Err(Error::MissingInput.into());
             }
             instantiate(input, inputs.subquery(), reader, control, eval, memory, &mut |child| {
                 let mut stats = control.metrics.map(|_| crate::operator::RecursiveStats::default());
-                recursive::iterate(child, reader, *lookup, traversal.as_deref(), joined.as_ref(),
+                recursive::iterate(child, reader, layout, *lookup, traversal.as_deref(), joined.as_ref(),
                     *distinct, predicates, expressions, params, eval, memory, &check, stats.as_mut(), run)?;
                 if let (Some(metrics), Some(sample)) = (control.metrics, stats) {
                     metrics.record_recursive(node, sample);

@@ -60,6 +60,8 @@ impl Origin {
 pub(super) struct Union {
     pub distinct: bool,
     pub traversal: Vec<(&'static str, String)>,
+    /// The frontier under ANALYZE: its peak size and where its rows were.
+    pub working: Option<executor::WorkingTable>,
 }
 
 impl Union {
@@ -71,6 +73,7 @@ impl Union {
         let mut union = Union {
             distinct,
             traversal: Vec::new(),
+            working: None,
         };
         if let Some(state) = traversal {
             let keys = |key: &physical_expr::traversal::TraversalKey| {
@@ -404,6 +407,7 @@ impl Iterations {
         distinct: bool,
         traversal: &physical_expr::traversal::Traversal,
         result: &crate::rows::CommonRows,
+        working: executor::WorkingTable,
         analyze: bool,
         verbose: bool,
     ) -> Option<Plan> {
@@ -412,7 +416,11 @@ impl Iterations {
             .iter()
             .map(|c| Some(quote(std::str::from_utf8(&c.name).ok()?.to_owned())))
             .collect::<Option<Vec<_>>>()?;
-        let op = Operator::Recursive(Union::new(distinct, Some(traversal), &columns)?);
+        let mut union = Union::new(distinct, Some(traversal), &columns)?;
+        if analyze {
+            union.working = Some(working);
+        }
+        let op = Operator::Recursive(union);
         let mut steps = Vec::new();
         let mut children = Vec::new();
         if let Some(marks) = self.marks {
