@@ -20,6 +20,7 @@
 //! (`append`/`read_at`); hash operators use `append_row`/`next_row` with
 //! the row codec.
 
+pub(crate) mod buffer;
 mod codec;
 mod partition;
 mod run;
@@ -571,6 +572,11 @@ pub(crate) struct SpillPartition {
 impl SpillPartition {
     pub fn length(&self) -> u64 {
         self.length
+    }
+
+    /// Rows appended so far, as `SpillPartition::append_row` counts them.
+    pub(super) fn row_count(&self) -> u64 {
+        self.rows
     }
 
     fn count_row_written(&mut self) {

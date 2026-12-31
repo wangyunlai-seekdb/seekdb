@@ -33,6 +33,10 @@ pub(in crate::session) use description::describe;
 use description::Observation;
 use crate::session::explain::{Plan, Summary};
 
+/// Rows moved between a definition's buffer and a streaming chain's
+/// saved rows per batch.
+const COMMAND_ROWS: usize = 64;
+
 pub(super) struct GroupPlan {
     pub plan: Plan,
     pub reads: Option<u64>,
@@ -488,9 +492,17 @@ impl Results {
         } else {
             Producer::Whole
         };
-        let mut saved = Vec::new();
+        // Rows of earlier producer inputs, buffered per definition like the
+        // current input's rows: past `work_mem` they go to a temporary file.
+        let memory = access.memory.for_execution(control);
+        let target = memory.sort_target().unwrap_or(usize::MAX);
+        let mut saved: Vec<Option<executor::SpillBuffer>> = Vec::new();
         if producer.len() > 1 {
-            saved.resize_with(chain.len(), Vec::new);
+            saved.extend(chain.iter().map(|&slot| {
+                self.common.get(slot).map(|common| {
+                    executor::SpillBuffer::new(CommonRows::layout(&common.columns), target, &memory)
+                })
+            }));
         }
         for index in 0..producer.len().max(1) {
             let mut input = producer.input(index);
@@ -511,18 +523,22 @@ impl Results {
                 } else {
                     let rows = output.rows()?;
                     control.account_rows(&mut self.retained, &rows)?;
-                    self.common[slot].rows = rows.into();
+                    let buffer = CommonRows::buffer(&self.common[slot].columns, target, &memory);
+                    buffer.push_batch(rows).map_err(error::Error::from)?;
+                    self.common[slot].rows = buffer;
                 }
             }
-            for (&slot, buffer) in chain.iter().zip(&mut saved) {
-                if let Some(common) = self.common.get_mut(slot) {
-                    buffer.extend(std::sync::Arc::unwrap_or_clone(mem::take(&mut common.rows)));
+            for (&slot, saved) in chain.iter().zip(saved.iter_mut()) {
+                let (Some(common), Some(saved)) = (self.common.get_mut(slot), saved.as_mut()) else { continue };
+                let mut cursor = common.rows.cursor();
+                while let Some(batch) = cursor.next_batch(COMMAND_ROWS).map_err(error::Error::from)? {
+                    saved.push_batch(batch).map_err(error::Error::from)?;
                 }
             }
         }
         for (&slot, rows) in chain.iter().zip(saved) {
-            if let Some(common) = self.common.get_mut(slot) {
-                common.rows = rows.into();
+            if let (Some(common), Some(rows)) = (self.common.get_mut(slot), rows) {
+                common.rows = std::sync::Arc::new(rows);
             }
         }
         Ok(())

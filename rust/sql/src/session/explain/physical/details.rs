@@ -31,6 +31,7 @@ pub(super) enum Detail<'a> {
     Sort(&'a SortRun),
     HashAgg(&'a executor::HashAggStats),
     Temp(&'a executor::SpillStats),
+    Storage(usize, u64),
     Runs(u64, u64),
     Sets(&'a [Grouping]),
     Targets(&'a Action),
@@ -313,6 +314,12 @@ impl Step {
                 if let Some(temp) = &self.temp {
                     emit(Temp(temp));
                 }
+            }
+        }
+        if let Some(buffer) = &self.buffer {
+            emit(Storage(buffer.memory_bytes, buffer.disk_bytes));
+            if let Some(temp) = &buffer.temp {
+                emit(Temp(temp));
             }
         }
         if !self.filter.is_empty() {

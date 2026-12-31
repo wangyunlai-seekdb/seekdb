@@ -99,6 +99,12 @@ impl MemoryBudget {
     pub fn reserve(&self) -> Reservation {
         Reservation { budget: self.clone(), bytes: 0 }
     }
+
+    /// The soft target of one sort or materialization, `work_mem`, once an
+    /// execution context stated it; `None` for a session-level budget.
+    pub fn sort_target(&self) -> Option<usize> {
+        self.sort_target
+    }
 }
 
 fn default_spill_dir() -> std::path::PathBuf {

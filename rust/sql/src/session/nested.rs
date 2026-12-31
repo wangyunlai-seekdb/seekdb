@@ -235,7 +235,7 @@ impl<'a> NestedSql<'a> {
             let notice = |message| self.session.function_notice(message);
             let mut writer = self
                 .session
-                .statement_writer(access, &notice, self.can_rebind())?;
+                .statement_writer(access, &notice, self.can_rebind(), self.control)?;
             self.session
                 .nested_write(access, &mut writer, self.control, checks, write, params)
         })?;
@@ -270,7 +270,7 @@ impl<'a> NestedSql<'a> {
             let notice = |message| self.session.function_notice(message);
             let mut writer = self
                 .session
-                .statement_writer(access, &notice, self.can_rebind())?;
+                .statement_writer(access, &notice, self.can_rebind(), self.control)?;
             if read {
                 self.session.analyze_query(
                     access,
@@ -329,7 +329,7 @@ impl<'a> NestedSql<'a> {
                 let notice = |message| self.session.function_notice(message);
                 let mut writer =
                     self.session
-                        .statement_writer(access, &notice, self.can_rebind())?;
+                        .statement_writer(access, &notice, self.can_rebind(), self.control)?;
                 let (output, mut rows) = self.session.execute_writable_query(
                     access,
                     &mut writer,

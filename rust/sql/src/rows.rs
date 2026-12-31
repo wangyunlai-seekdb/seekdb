@@ -164,7 +164,25 @@ pub(crate) struct CommonRows {
     pub implicit_suffix: Option<usize>,
     pub name: Vec<u8>,
     pub columns: Vec<crate::SelectColumn>,
-    pub rows: std::sync::Arc<Vec<Vec<values::ScalarValue>>>,
+    /// The definition's result, evaluated once and scanned once per
+    /// reference; it spills past `work_mem` into a temporary file.
+    pub rows: std::sync::Arc<executor::SpillBuffer>,
+}
+
+impl CommonRows {
+    /// The row layout every scan of a definition sees, from its columns.
+    pub(crate) fn layout(columns: &[crate::SelectColumn]) -> sql_types::RowLayout {
+        sql_types::RowLayout::new(columns.iter().map(|column| column.descriptor.clone()).collect())
+    }
+
+    /// A buffer for rows of `columns` that spills past `target` bytes.
+    pub(crate) fn buffer(
+        columns: &[crate::SelectColumn],
+        target: usize,
+        memory: &executor::MemoryBudget,
+    ) -> std::sync::Arc<executor::SpillBuffer> {
+        std::sync::Arc::new(executor::SpillBuffer::new(Self::layout(columns), target, memory))
+    }
 }
 
 pub(crate) struct Access<'a> {

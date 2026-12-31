@@ -319,6 +319,8 @@ impl Plan {
                             stats.batches, stats.peak_kb
                         )
                     }
+                    Storage(memory, 0) => format!("Memory: {}kB", memory / 1024),
+                    Storage(_, disk) => format!("Disk: {}kB", disk / 1024),
                     Temp(stats) if !self.buffers || !stats.spilled => return,
                     Temp(stats) => {
                         if self.io_timing {
@@ -435,6 +437,8 @@ impl Plan {
                         plan["Hash Batches"] = json!(stats.batches);
                         plan["Peak Memory Usage"] = json!(stats.peak_kb);
                     }
+                    Storage(memory, 0) => plan["Memory Usage"] = json!(memory / 1024),
+                    Storage(_, disk) => plan["Disk Usage"] = json!(disk / 1024),
                     Temp(stats) if !self.buffers || !stats.spilled => (),
                     Temp(stats) => {
                         plan["Temp Read Blocks"] = json!(blocks(stats.bytes_read));

@@ -125,6 +125,7 @@ impl Plan {
                 fallbacks: 0,
                 hash_agg: None,
                 temp: None,
+                buffer: None,
             });
         }
         self
@@ -257,6 +258,7 @@ impl Plan {
                         fallbacks: 0,
                         hash_agg: None,
                         temp: None,
+                        buffer: None,
                     }],
                     buffers: false,
                     io_timing: false,
@@ -298,6 +300,7 @@ impl Plan {
                 fallbacks: 0,
                 hash_agg: None,
                 temp: None,
+                buffer: None,
             }],
             buffers: false,
             io_timing: false,
@@ -447,6 +450,7 @@ impl Plan {
             fallbacks: 0,
             hash_agg: None,
             temp: None,
+            buffer: None,
         });
         Ok(Self { steps, buffers: false, io_timing: false })
     }
@@ -505,6 +509,7 @@ impl Plan {
                 fallbacks: 0,
                 hash_agg: None,
                 temp: None,
+                buffer: None,
             });
         }
         Some(Self { steps, buffers: false, io_timing: false })
@@ -603,6 +608,7 @@ impl Plan {
             fallbacks: 0,
             hash_agg: None,
             temp: None,
+            buffer: None,
         })
     }
 

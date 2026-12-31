@@ -188,7 +188,7 @@ impl AfterQueue {
                     event,
                     actor,
                     events.updated.clone(),
-                    TransitionTables::default(),
+                    TransitionTables::new(&writer.memory),
                 );
                 writer.session.fire_statement(
                     writer,
@@ -278,7 +278,7 @@ impl AfterQueue {
             let batch = &mut self.batches[index];
             batch
                 .transitions
-                .append(writer.transitions.take_event(event));
+                .append(writer.transitions.take_event(event))?;
             batch.assigned.clone_from(&events.updated);
             self.schedule(index);
         }
@@ -337,7 +337,10 @@ impl AfterQueue {
                         }
                         batch.closed = true;
                         let mut statement = writer.nested();
-                        statement.transitions = mem::take(&mut batch.transitions);
+                        statement.transitions = mem::replace(
+                            &mut batch.transitions,
+                            TransitionTables::new(&writer.memory),
+                        );
                         session.with_execution_role(writer.tx, batch.actor, || {
                             session.fire_statement(
                                 &statement,
@@ -381,7 +384,10 @@ impl AfterQueue {
             let assigned = action.assigned_columns();
             let index = if let Some(index) = existing {
                 let batch = &mut self.batches[index];
-                nested.transitions = mem::take(&mut batch.transitions);
+                nested.transitions = mem::replace(
+                    &mut batch.transitions,
+                    TransitionTables::new(&writer.memory),
+                );
                 batch.assigned.clone_from(&assigned);
                 batch.actor = actor;
                 index
@@ -391,7 +397,7 @@ impl AfterQueue {
                     event,
                     actor,
                     assigned.clone(),
-                    TransitionTables::default(),
+                    TransitionTables::new(&writer.memory),
                 )
             };
             nested.prepare_references(catalog, &table)?;

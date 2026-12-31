@@ -178,21 +178,9 @@ impl Session {
         query: QuerySource<'_>,
         params: (Parameters<'_>, &[ScalarValue]),
     ) -> error::Result<Vec<CommonRows>> {
-        walk_definitions(access, query, params.0, control, &query.node.required_ctes(), |scope, part| {
-            if part.node.as_query().is_some() {
-                return self.collect_common_rows(scope, control, pending, part, params);
-            }
-            let write = WriteSource {
-                node: part.node,
-                source: part.source,
-                settings: part.settings,
-            };
-            let result =
-                self.execute_mutation(scope, &mut writer.nested(), control, pending, after, write, params, &[])?;
-            if result.settings.is_some() {
-                return Err(sql_error::unsupported());
-            }
-            Ok(result.returned.unwrap_or_default())
+        walk_observed(access, query, params.0, control, &query.node.required_ctes(), &mut Collector {
+            session: self, control, pending, params,
+            writer: Some(writer), after: Some(after),
         })
     }
 
@@ -245,13 +233,16 @@ impl Session {
         execution: Option<(&[ScalarValue], ExecContext<'_>)>,
     ) -> error::Result<Vec<CommonRows>> {
         let control = execution.map(|(_, control)| control).unwrap_or_default();
-        walk_definitions(access, query, types, control, &query.node.required_ctes(), |scope, part| {
-            if part.node.as_query().is_none() { return Err(sql_error::unsupported()); }
-            if let Some((values, control)) = execution {
-                self.collect_common_rows(scope, control, &mut DeferredChecks::default(), part, (types, values))
-            } else {
+        let Some((values, _)) = execution else {
+            return walk_definitions(access, query, types, control, &query.node.required_ctes(), |scope, part| {
+                if part.node.as_query().is_none() { return Err(sql_error::unsupported()); }
                 Ok((compile_read(scope, part, types)?.columns().to_vec(), Vec::new()))
-            }
+            });
+        };
+        let mut pending = DeferredChecks::default();
+        walk_observed(access, query, types, control, &query.node.required_ctes(), &mut Collector {
+            session: self, control, pending: &mut pending, params: (types, values),
+            writer: None, after: None,
         })
     }
 
@@ -271,21 +262,35 @@ impl Session {
         &self, access: &Access<'_>, control: ExecContext<'_>, pending: &mut DeferredChecks,
         plan: &crate::session::ReadPlan, parameters: &[ScalarValue],
     ) -> error::Result<QueryRows> {
+        let mut rows = Vec::new();
+        let columns = self.collect_plan_into(access, control, pending, plan, parameters, |batch| {
+            rows.extend(batch);
+            Ok(())
+        })?;
+        Ok((columns, rows))
+    }
+
+    /// Execute a read plan, handing every batch to `deliver` as the plan
+    /// produces it. Returns the plan's columns.
+    pub(super) fn collect_plan_into(
+        &self, access: &Access<'_>, control: ExecContext<'_>, pending: &mut DeferredChecks,
+        plan: &crate::session::ReadPlan, parameters: &[ScalarValue],
+        mut deliver: impl FnMut(Vec<Vec<ScalarValue>>) -> error::Result<()>,
+    ) -> error::Result<Vec<crate::SelectColumn>> {
         let checks = Default::default();
         let functions = functions::Calls::new(self, access).with_checks(&checks);
-        let mut rows = Vec::new();
         let mut retained = 0;
         functions.evaluate(|eval| {
             plan.execute(parameters, access, control, eval, |mut batches| {
                 while let Some(batch) = batches.next_batch(NonZeroUsize::new(64).unwrap())? {
                     control.account_rows(&mut retained, &batch)?;
-                    rows.extend(batch);
+                    deliver(batch)?;
                 }
                 Ok(())
             })
         })?;
         pending.append(checks.into_inner());
-        Ok((plan.columns().to_vec(), rows))
+        Ok(plan.columns().to_vec())
     }
 }
 
@@ -327,11 +332,28 @@ pub(in crate::session) enum Part {
     Iteration,
 }
 
+/// Receives the batches of a materialized definition with their row layout.
+pub(in crate::session) type RowSink<'a> =
+    dyn FnMut(&sql_types::RowLayout, Vec<Vec<ScalarValue>>) -> error::Result<()> + 'a;
+
 /// Report the same inputs consumed by the materializer. Ordinary callers
 /// only supply a read callback and retain no history of the iterations.
 pub(in crate::session) trait Visitor {
     fn read(&mut self, access: &Access<'_>, query: QuerySource<'_>, owner: Definition<'_>)
         -> error::Result<QueryRows>;
+
+    /// Read a part that is materialized, handing every batch to `sink` as
+    /// the plan produces it, with the layout of its columns, so a large
+    /// definition spills instead of growing in memory. Returns the columns.
+    fn read_into(&mut self, access: &Access<'_>, query: QuerySource<'_>, owner: Definition<'_>,
+        sink: &mut RowSink<'_>,
+    ) -> error::Result<Vec<crate::SelectColumn>> {
+        let (columns, rows) = self.read(access, query, owner)?;
+        if !rows.is_empty() {
+            sink(&CommonRows::layout(&columns), rows)?;
+        }
+        Ok(columns)
+    }
 
     fn skipped(&mut self, _access: &Access<'_>, _query: QuerySource<'_>, _owner: Definition<'_>)
         -> error::Result<()> { Ok(()) }
@@ -349,17 +371,94 @@ where F: FnMut(&Access<'_>, QuerySource<'_>, Definition<'_>) -> error::Result<Qu
     }
 }
 
+/// The executing visitor: every definition is read once, a data-modifying
+/// one through its writer. Definitions that are materialized stream their
+/// batches straight into the buffer instead of a `Vec`.
+struct Collector<'a, 'w> {
+    session: &'a Session,
+    control: ExecContext<'a>,
+    pending: &'a mut DeferredChecks,
+    params: (Parameters<'a>, &'a [ScalarValue]),
+    writer: Option<&'a mut Writer<'w>>,
+    after: Option<&'a mut AfterQueue>,
+}
+
+impl Visitor for Collector<'_, '_> {
+    fn read(&mut self, scope: &Access<'_>, query: QuerySource<'_>, _: Definition<'_>)
+        -> error::Result<QueryRows> {
+        if query.node.as_query().is_some() {
+            return self.session.collect_common_rows(scope, self.control, self.pending, query, self.params);
+        }
+        let (Some(writer), Some(after)) = (self.writer.as_deref_mut(), self.after.as_deref_mut()) else {
+            return Err(sql_error::unsupported());
+        };
+        let write = WriteSource { node: query.node, source: query.source, settings: query.settings };
+        let result = self.session.execute_mutation(scope, &mut writer.nested(), self.control,
+            self.pending, after, write, self.params, &[])?;
+        if result.settings.is_some() {
+            return Err(sql_error::unsupported());
+        }
+        Ok(result.returned.unwrap_or_default())
+    }
+
+    fn read_into(&mut self, scope: &Access<'_>, query: QuerySource<'_>, owner: Definition<'_>,
+        sink: &mut RowSink<'_>,
+    ) -> error::Result<Vec<crate::SelectColumn>> {
+        if query.node.as_query().is_none() {
+            // The RETURNING rows of a data-modifying definition, as one batch.
+            let (columns, rows) = self.read(scope, query, owner)?;
+            if !rows.is_empty() {
+                sink(&CommonRows::layout(&columns), rows)?;
+            }
+            return Ok(columns);
+        }
+        let plan = compile_read(scope, query, self.params.0)?;
+        let layout = CommonRows::layout(plan.columns());
+        self.session.collect_plan_into(scope, self.control, self.pending, &plan, self.params.1,
+            |batch| sink(&layout, batch))
+    }
+}
+
 fn read_part(
     scope: &Access<'_>, part: QuerySource<'_>, types: Parameters<'_>, control: ExecContext<'_>,
     visit: &mut dyn Visitor, demand: Option<usize>, owner: Definition<'_>,
-) -> error::Result<QueryRows> {
+) -> error::Result<(Vec<crate::SelectColumn>, executor::SpillBuffer)> {
+    // The statement's budget: the store, `work_mem` and `temp_file_limit`
+    // of the control, as the executor's own spills see them.
+    let memory = scope.memory.for_execution(control);
+    let target = memory.sort_target().unwrap_or(usize::MAX);
+    let mut buffer = None;
+    let columns = read_part_into(scope, part, Read { types, control }, visit, demand, owner, &mut |layout, batch| {
+        let buffer = match &mut buffer {
+            Some(buffer) => buffer,
+            // The layout arrives with the first batch, once the part is bound.
+            None => buffer.insert(executor::SpillBuffer::new(layout.clone(), target, &memory)),
+        };
+        buffer.push_batch(batch).map_err(error::Error::from)
+    })?;
+    let buffer = buffer.unwrap_or_else(|| executor::SpillBuffer::new(CommonRows::layout(&columns), target, &memory));
+    Ok((columns, buffer))
+}
+
+/// How a part is bound and run.
+#[derive(Clone, Copy)]
+struct Read<'a> {
+    types: Parameters<'a>,
+    control: ExecContext<'a>,
+}
+
+fn read_part_into(
+    scope: &Access<'_>, part: QuerySource<'_>, read: Read<'_>,
+    visit: &mut dyn Visitor, demand: Option<usize>, owner: Definition<'_>,
+    sink: &mut RowSink<'_>,
+) -> error::Result<Vec<crate::SelectColumn>> {
     if part.node.as_query().is_none() || !part.node.requires_cte_materialization() {
-        return visit.read(scope, part, owner);
+        return visit.read_into(scope, part, owner, sink);
     }
-    let common = walk_bounded(scope, part, types, control, &part.node.required_ctes(), demand, visit, owner.depth + 1)?;
+    let common = walk_bounded(scope, part, read.types, read.control, &part.node.required_ctes(), demand, visit, owner.depth + 1)?;
     let inputs = visible(scope, &common);
     let body = part.node.without_with_clause();
-    visit.read(&scope.with_common(&inputs), QuerySource { node: &body, ..part }, owner)
+    visit.read_into(&scope.with_common(&inputs), QuerySource { node: &body, ..part }, owner, sink)
 }
 
 // A LIMIT can stop recursion only for a one-to-one consumer. Sorting,
@@ -498,6 +597,11 @@ fn walk_bounded(
         let distinct = terms.is_some() && definition.query.as_query().and_then(|q| q.set_query())
             .is_some_and(|set| set.operator == parser::SetOperator::Union);
         let mut seen = distinct.then(std::collections::HashSet::new);
+        // PostgreSQL's tuplestore keeps a materialized definition in memory
+        // up to `work_mem`, then spills it; the same target bounds the
+        // working table and the deduplicated result of a recursion.
+        let memory = access.memory.for_execution(control);
+        let target = memory.sort_target().unwrap_or(usize::MAX);
         let (mut columns, mut rows) = {
             let inputs = visible(access, &common);
             let scope = access.with_common(&inputs);
@@ -521,14 +625,19 @@ fn walk_bounded(
             visit.read(access, part, Definition { part: Part::CycleValues, ..owner })
         })?;
         if traversal.width() > 0 {
-            for row in &mut rows { traversal.extend(row, &[], 0)?; }
+            rows = rebuild(&rows, &columns, target, &memory, |batch| {
+                for row in batch { traversal.extend(row, &[], 0)?; }
+                Ok(())
+            })?;
         }
-        retain_iteration(control, &mut retained, &mut seen, &mut rows)?;
+        retain_iteration(control, &mut retained, &mut seen, &mut rows, &columns, target, &memory)?;
+        // SEARCH / CYCLE columns included, as every later row carries them.
+        let layout = CommonRows::layout(&columns);
         common.push(CommonRows {
             implicit_suffix: None,
             name: name.to_vec(),
             columns,
-            rows: rows.into(),
+            rows: std::sync::Arc::new(rows),
         });
         if let Some((_, step)) = terms {
             // The recursive term reads only the previous iteration. Keep
@@ -555,25 +664,34 @@ fn walk_bounded(
             let iteration = Definition { part: Part::Iteration, ..owner };
             let mut started = false;
             let mut depth = 0i64;
-            let mut result = Vec::new();
+            let mut result = executor::SpillBuffer::new(layout.clone(), target, &memory);
             loop {
                 control.check()?;
                 let work = common.last_mut().ok_or_else(sql_error::invalid_row)?;
                 if demand.is_some_and(|n| result.len().saturating_add(work.rows.len()) >= n) {
-                    result.append(std::sync::Arc::make_mut(&mut work.rows));
-                    work.rows = result.into();
+                    drain(&work.rows, &mut result)?;
+                    work.rows = std::sync::Arc::new(result);
                     break;
                 }
                 let pending = demand.map(|n| n.saturating_sub(result.len()).saturating_sub(work.rows.len()));
                 // Keep cycle-closing rows in the output, but exclude them
                 // from the next scan of this level's working table.
                 if traversal.cycle.is_some() {
-                    let current = std::mem::take(&mut work.rows);
-                    work.rows = current.iter().filter(|row| traversal.expandable(row))
-                        .cloned().collect::<Vec<_>>().into();
-                    result.append(&mut std::sync::Arc::unwrap_or_clone(current));
+                    let expandable = executor::SpillBuffer::new(layout.clone(), target, &memory);
+                    {
+                        let mut cursor = work.rows.cursor();
+                        while let Some(current) =
+                            cursor.next_batch(ITERATION_ROWS).map_err(error::Error::from)?
+                        {
+                            let continuing = current.iter().filter(|row| traversal.expandable(row))
+                                .cloned().collect::<Vec<_>>();
+                            result.push_batch(current).map_err(error::Error::from)?;
+                            expandable.push_batch(continuing).map_err(error::Error::from)?;
+                        }
+                    }
+                    work.rows = std::sync::Arc::new(expandable);
                     if work.rows.is_empty() && !result.is_empty() {
-                        work.rows = result.into();
+                        work.rows = std::sync::Arc::new(result);
                         break;
                     }
                 }
@@ -592,22 +710,25 @@ fn walk_bounded(
                 }
                 if traversal.width() > 0 {
                     depth = depth.checked_add(1).ok_or_else(sql_error::unsupported)?;
-                    for row in &mut next {
-                        control.check()?;
-                        let width = row.len().checked_sub(traversal.width()).ok_or_else(sql_error::invalid_row)?;
-                        let parent = row.split_off(width);
-                        traversal.extend(row, &parent, depth)?;
-                    }
+                    next = rebuild(&next, &columns, target, &memory, |batch| {
+                        for row in batch {
+                            control.check()?;
+                            let width = row.len().checked_sub(traversal.width()).ok_or_else(sql_error::invalid_row)?;
+                            let parent = row.split_off(width);
+                            traversal.extend(row, &parent, depth)?;
+                        }
+                        Ok(())
+                    })?;
                 }
-                retain_iteration(control, &mut retained, &mut seen, &mut next)?;
+                retain_iteration(control, &mut retained, &mut seen, &mut next, &columns, target, &memory)?;
                 if traversal.cycle.is_none() {
-                    result.append(std::sync::Arc::make_mut(&mut work.rows));
+                    drain(&work.rows, &mut result)?;
                 }
                 if next.is_empty() {
-                    work.rows = result.into();
+                    work.rows = std::sync::Arc::new(result);
                     break;
                 }
-                work.rows = next.into();
+                work.rows = std::sync::Arc::new(next);
             }
             if !started {
                 let inputs = visible(access, &common);
@@ -621,29 +742,62 @@ fn walk_bounded(
     Ok(common)
 }
 
+/// Rows moved between buffers per batch while a recursion walks them.
+const ITERATION_ROWS: usize = 64;
+
+/// Append every row of `from` to `into`, in order.
+fn drain(from: &executor::SpillBuffer, into: &mut executor::SpillBuffer) -> error::Result<()> {
+    let mut cursor = from.cursor();
+    while let Some(batch) = cursor.next_batch(ITERATION_ROWS).map_err(error::Error::from)? {
+        into.push_batch(batch).map_err(error::Error::from)?;
+    }
+    Ok(())
+}
+
+/// Copy a buffer batch by batch through `edit` into a buffer of `columns`.
+fn rebuild(
+    rows: &executor::SpillBuffer, columns: &[crate::SelectColumn], target: usize,
+    memory: &executor::MemoryBudget,
+    mut edit: impl FnMut(&mut Vec<Vec<ScalarValue>>) -> error::Result<()>,
+) -> error::Result<executor::SpillBuffer> {
+    let out = executor::SpillBuffer::new(CommonRows::layout(columns), target, memory);
+    let mut cursor = rows.cursor();
+    while let Some(mut batch) = cursor.next_batch(ITERATION_ROWS).map_err(error::Error::from)? {
+        edit(&mut batch)?;
+        out.push_batch(batch).map_err(error::Error::from)?;
+    }
+    Ok(out)
+}
+
 // UNION filters duplicates against all previous iterations, including the
 // seed and other rows in the same batch. NULLs compare equal for this purpose.
 fn retain_iteration(
     control: ExecContext<'_>,
     used: &mut usize,
     seen: &mut Option<std::collections::HashSet<Vec<u8>>>,
-    rows: &mut Vec<Vec<ScalarValue>>,
+    rows: &mut executor::SpillBuffer,
+    columns: &[crate::SelectColumn],
+    target: usize,
+    memory: &executor::MemoryBudget,
 ) -> error::Result<()> {
-    if let Some(seen) = seen {
-        let mut keep = 0;
-        for i in 0..rows.len() {
+    let Some(seen) = seen else { return Ok(()) };
+    let out = executor::SpillBuffer::new(CommonRows::layout(columns), target, memory);
+    let mut cursor = rows.cursor();
+    while let Some(batch) = cursor.next_batch(ITERATION_ROWS).map_err(error::Error::from)? {
+        let mut kept = Vec::new();
+        for row in batch {
             control.check()?;
-            let key = row_store::not_distinct_key(&rows[i])?;
+            let key = row_store::not_distinct_key(&row)?;
             let bytes = size_of::<Vec<u8>>().saturating_add(key.capacity());
             if seen.insert(key) {
                 control.account_bytes(used, bytes)?;
-                rows.swap(keep, i);
-                keep += 1;
+                kept.push(row);
             }
         }
-        rows.truncate(keep);
+        control.account_rows(used, &kept)?;
+        out.push_batch(kept).map_err(error::Error::from)?;
     }
-    control.account_rows(used, rows)?;
+    *rows = out;
     Ok(())
 }
 

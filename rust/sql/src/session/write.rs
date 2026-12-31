@@ -1443,11 +1443,13 @@ impl Session {
         access: &'a Access<'_>,
         notice: &'a dyn Fn(String),
         can_rebind: bool,
+        control: ExecContext<'_>,
     ) -> error::Result<Writer<'a>> {
         let tx = access.owner.ok_or_else(sql_error::invalid_row)?;
         let statement = access.statement.ok_or_else(sql_error::invalid_row)?;
         let engine = self.instance.engine();
         Ok(Writer {
+            memory: self.memory.for_execution(control),
             can_rebind,
             nested_command: self.nested_command.get(),
             with_start: None,
@@ -1464,7 +1466,7 @@ impl Session {
             return_old_xmin: false,
             return_xids: false,
             return_images: false,
-            transitions: Default::default(),
+            transitions: crate::session::trigger::TransitionTables::new(&self.memory.for_execution(control)),
             statement,
             rows: row_store::RowWriter::new(engine.statement_writes(tx, statement))
                 .as_role(self.execution_settings().current_user()),
@@ -1773,7 +1775,7 @@ impl Session {
         let target = plan.target.table.destination(relation.as_ref())?;
         let source_oid = target.oid();
         let _active = self.use_relation(source_oid);
-        writer.transitions = Default::default();
+        writer.transitions = crate::session::trigger::TransitionTables::new(&writer.memory);
         let events = plan.events(target);
         after.begin(writer, target, &events, pending)?;
         writer.merge = merging;
@@ -2052,7 +2054,7 @@ impl Session {
                 read_version = Some(access.snapshot.version());
                 access.statement_settings = Some(&changes);
                 let notice = |message| self.function_notice(message);
-                let mut writer = self.statement_writer(&access, &notice, can_rebind)?;
+                let mut writer = self.statement_writer(&access, &notice, can_rebind, control)?;
                 let result = operation(self, &access, &mut writer, control, &mut pending)?;
                 // Cancellation during the last row or trigger must precede
                 // end_statement, while all of its writes can still roll back.

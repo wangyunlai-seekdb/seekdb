@@ -20,9 +20,14 @@ use catalog_types::ColumnVisibility;
 use std::sync::Arc;
 use values::ScalarValue;
 
-#[derive(Default)]
+/// Rows moved between two images' buffers per batch.
+const IMAGE_ROWS: usize = 64;
+
 pub(crate) struct TransitionTables {
     images: Vec<Image>,
+    // The statement's budget: where the images' rows spill, and past how
+    // many bytes (`work_mem`).
+    memory: executor::MemoryBudget,
 }
 
 /// Transition tables and AFTER events retain the same payloads. Keep the
@@ -42,13 +47,32 @@ struct Image {
 }
 
 impl TransitionTables {
+    /// Tables whose rows spill past the budget's sort target into its store.
+    pub(crate) fn new(memory: &executor::MemoryBudget) -> Self {
+        Self { images: Vec::new(), memory: memory.clone() }
+    }
+
+    fn target(&self) -> usize {
+        self.memory.sort_target().unwrap_or(usize::MAX)
+    }
+
+    fn buffer(&self, columns: &[crate::SelectColumn]) -> Arc<executor::SpillBuffer> {
+        Arc::new(executor::SpillBuffer::new(
+            crate::rows::CommonRows::layout(columns),
+            self.target(),
+            &self.memory,
+        ))
+    }
+
     /// A command can have several writers for one target, including a
-    /// writable CTE that modifies the same relation as its consumer.
-    pub(super) fn append(&mut self, part: Self) {
+    /// writable CTE that modifies the same relation as its consumer. The
+    /// rows move batch by batch, so a table already on disk stays there.
+    pub(super) fn append(&mut self, part: Self) -> error::Result<()> {
         if self.images.is_empty() {
             *self = part;
-            return;
+            return Ok(());
         }
+        let target = self.target();
         for image in part.images {
             if let Some(current) = self
                 .images
@@ -56,17 +80,37 @@ impl TransitionTables {
                 .find(|i| i.event == image.event && i.old == image.old)
             {
                 current.charges.extend(image.charges);
-                Arc::make_mut(&mut current.table.rows)
-                    .extend(Arc::unwrap_or_clone(image.table.rows));
+                if Arc::strong_count(&current.table.rows) > 1 {
+                    // Copy on write, as the `Vec` did: a table a trigger is
+                    // reading is not appended to in place.
+                    let merged = executor::SpillBuffer::new(
+                        current.table.rows.layout().clone(),
+                        target,
+                        &self.memory,
+                    );
+                    Self::drain(&current.table.rows, &merged)?;
+                    current.table.rows = Arc::new(merged);
+                }
+                Self::drain(&image.table.rows, &current.table.rows)?;
             } else {
                 self.images.push(image);
             }
         }
+        Ok(())
+    }
+
+    /// Append every row of `from` to `into`, in order.
+    fn drain(from: &executor::SpillBuffer, into: &executor::SpillBuffer) -> error::Result<()> {
+        let mut cursor = from.cursor();
+        while let Some(batch) = cursor.next_batch(IMAGE_ROWS).map_err(error::Error::from)? {
+            into.push_batch(batch).map_err(error::Error::from)?;
+        }
+        Ok(())
     }
 
     pub(super) fn take_event(&mut self, event: TriggerEvent) -> Self {
         let images = self.images.extract_if(.., |i| i.event == event).collect();
-        Self { images }
+        Self { images, memory: self.memory.clone() }
     }
 
     /// Inherited relations may have different column order and hidden
@@ -109,7 +153,7 @@ impl TransitionTables {
                 image.slots = slots;
                 continue;
             }
-            let columns = visible
+            let columns: Vec<crate::SelectColumn> = visible
                 .map(|c| crate::SelectColumn {
                     descriptor: c.column_type.clone(),
                     name: c.name.clone(),
@@ -123,6 +167,7 @@ impl TransitionTables {
                     display_length: None,
                 })
                 .collect();
+            let rows = self.buffer(&columns);
             self.images.push(Image {
                 charges: Vec::new(),
                 event,
@@ -132,7 +177,7 @@ impl TransitionTables {
                     implicit_suffix: None,
                     name: Vec::new(),
                     columns,
-                    rows: Arc::default(),
+                    rows,
                 },
             });
         }
@@ -144,7 +189,6 @@ impl TransitionTables {
         event: TriggerEvent,
         old: Option<&[ScalarValue]>,
         new: Option<&[ScalarValue]>,
-        budget: &executor::MemoryBudget,
     ) -> error::Result<Captured> {
         let mut captured = Captured::default();
         for image in self.images.iter_mut().filter(|i| i.event == event) {
@@ -154,13 +198,11 @@ impl TransitionTables {
                 .iter()
                 .map(|&slot| input.get(slot).cloned().ok_or_else(sql_error::invalid_row))
                 .collect::<error::Result<_>>()?;
-            let mut charge = budget.reserve();
+            let mut charge = self.memory.reserve();
             charge.grow(std::mem::size_of_val(row.as_slice()))?;
             for value in &row {
                 charge.grow(value.retained_payload_bytes())?;
             }
-            let rows = Arc::make_mut(&mut image.table.rows);
-            charge.reserve_slot(rows)?;
             charge.reserve_slot(&mut image.charges)?;
             let charge = Arc::new(charge);
             if image.old {
@@ -169,7 +211,8 @@ impl TransitionTables {
                 captured.new = Some(charge.clone());
             }
             image.charges.push(charge);
-            rows.push(row);
+            // One image per written row: a single-row batch.
+            image.table.rows.push_batch(vec![row])?;
         }
         Ok(captured)
     }
