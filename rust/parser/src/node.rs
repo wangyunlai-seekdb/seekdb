@@ -696,12 +696,16 @@ impl Node {
         target.as_named_table()
     }
 
+    fn write_parameter(slot: usize) -> Self {
+        Self::new(Kind::Parameter, vec![])
+            .text(format!("${}", slot + 1))
+            .value(slot as u64)
+    }
+
     /// Project the old target key and all RHS expressions from the same join
     /// row. Internal parameters belong only to the single-row write plan.
     pub fn joined_write_plans(&self, keys: &[&str], nulls_not_distinct: bool, internal_locator: bool) -> Option<(Self, Self)> {
         let table = self.joined_write_target()?;
-        let parameter = |i: usize| Self::new(Kind::Parameter, vec![])
-            .text(format!("${}", i + 1)).value(i as u64);
         let mut read = Box::<Select>::default();
         read.with = self.children.iter().find(|n| n.kind == Kind::WithClause).map(Self::copy_subtree);
         let mut condition = None;
@@ -715,7 +719,7 @@ impl Node {
             let key = if internal_locator { Self::number("1", 0, 0).ok()? } else { column.copy_subtree() };
             read.projection.push(Self::projection(key, None));
             let op = if nulls_not_distinct { "<=>" } else { "=" };
-            let test = Self::binary(op.into(), column, parameter(slot)).ok()?;
+            let test = Self::binary(op.into(), column, Self::write_parameter(slot)).ok()?;
             condition = Some(match condition {
                 None => test,
                 Some(left) => Self::binary("and".into(), left, test).ok()?,
@@ -734,9 +738,7 @@ impl Node {
                 read.from.extend(sources.children.iter().map(Self::copy_subtree));
             }
         }
-        if crate::query::query_has_filter(self) {
-            read.filter = Some(crate::query::query_filter(self).copy_subtree());
-        }
+        read.filter = crate::query::query_filter(self).map(Self::copy_subtree);
         // A triggered view carries OLD directly from the join. There is
         // no key lookup, and a DELETE may have no user projections.
         if read.projection.is_empty() {
@@ -760,8 +762,6 @@ impl Node {
 
     fn project_assignments(&self, read: &mut Select, mut slot: usize) -> Option<Vec<Self>> {
         let mut assignments = Vec::new();
-        let parameter = |i: usize| Self::new(Kind::Parameter, vec![])
-            .text(format!("${}", i + 1)).value(i as u64);
         for (column, value) in self.update_assignments() {
             if let Some(columns) = column.row_expression() {
                 if value.kind == Kind::Select {
@@ -775,7 +775,7 @@ impl Node {
                     read.projection.push(Self::projection(query, None));
                     for (i, target) in columns.iter().enumerate() {
                         let name = Self::new(Kind::Ident, vec![]).text(format!("f{}", i + 1));
-                        let field = Self::new(Kind::FieldSelect, vec![parameter(slot), name]);
+                        let field = Self::new(Kind::FieldSelect, vec![Self::write_parameter(slot), name]);
                         assignments.push(Self::new(Kind::Assignment, vec![target.copy_subtree(), field]));
                     }
                     slot += 1;
@@ -784,7 +784,7 @@ impl Node {
                         read.projection.push(Self::projection(field.copy_subtree(), None));
                     }
                     for target in columns {
-                        assignments.push(Self::new(Kind::Assignment, vec![target.copy_subtree(), parameter(slot)]));
+                        assignments.push(Self::new(Kind::Assignment, vec![target.copy_subtree(), Self::write_parameter(slot)]));
                         slot += 1;
                     }
                 }
@@ -792,7 +792,7 @@ impl Node {
                 assignments.push(Self::new(Kind::Assignment, vec![column.copy_subtree(), value.copy_subtree()]));
             } else {
                 read.projection.push(Self::projection(value.copy_subtree(), None));
-                assignments.push(Self::new(Kind::Assignment, vec![column.copy_subtree(), parameter(slot)]));
+                assignments.push(Self::new(Kind::Assignment, vec![column.copy_subtree(), Self::write_parameter(slot)]));
                 slot += 1;
             }
         }
@@ -810,8 +810,7 @@ impl Node {
         let mut row = Box::<Select>::default();
         for (i, name) in names.iter().enumerate() {
             let column = Self::new(Kind::Ident, vec![]).text(std::str::from_utf8(name).ok()?.to_owned()).value(1);
-            let param = Self::new(Kind::Parameter, vec![])
-                .text(format!("${}", offset + i + 1)).value((offset + i) as u64);
+            let param = Self::write_parameter(offset + i);
             row.projection.push(Self::projection(param, Some(column)));
         }
         read.from.push(Self::new(Kind::Table, vec![Self::select(row).ok()?,
@@ -822,7 +821,7 @@ impl Node {
     pub fn conflict_guard_query(&self, offset: usize, names: &[&[u8]]) -> Option<Self> {
         let mut read = self.conflict_input(offset, names)?;
         read.projection.push(Self::projection(Self::number("1", 0, 0).ok()?, None));
-        read.filter = Some(crate::query::query_filter(self).copy_subtree());
+        read.filter = Some(crate::query::query_filter(self).unwrap().copy_subtree());
         Self::select(read).ok()
     }
 
@@ -847,7 +846,7 @@ impl Node {
     /// Extra names in a RETURNING projection are qualified-only aliases.
     pub fn returning_image(&self) -> Option<(&[u8], bool)> {
         (self.kind == Kind::Table && self.value & 2 != 0)
-            .then(|| (crate::query::table_alias(self).as_text(), self.value & 4 != 0))
+            .then(|| (crate::query::table_alias(self).unwrap().as_text(), self.value & 4 != 0))
     }
 
     pub fn returning_aliases(&self) -> impl Iterator<Item = (bool, &[u8], usize)> {
@@ -1078,16 +1077,14 @@ impl Node {
             return Some(None);
         };
         let mut assignments = list.copy_subtree();
-        let parameter = |slot: usize| Self::new(Kind::Parameter, vec![])
-            .text(format!("${}", slot + 1)).value(slot as u64);
         // Bind EXCLUDED, then the incoming expression keys. Keep the
         // command parameters in a disjoint suffix in their original order.
         let internal = columns.len() + expressions.len();
         let mut external = 0;
         let mut guard = clause.children.iter().find(|n| n.kind == Kind::Where).map(Self::copy_subtree);
         let table = self.children.iter().find(|n| n.kind == Kind::InsertTarget)?.aliased_target();
-        let target = if crate::query::table_has_alias(&table) {
-            crate::query::table_alias(&table)
+        let target = if let Some(alias) = crate::query::table_alias(&table) {
+            alias
         } else {
             table.as_named_query_table()?.name
         };
@@ -1127,7 +1124,7 @@ impl Node {
             if node.kind == Kind::Parameter {
                 let slot = node.value as usize;
                 external = external.max(slot + 1);
-                *node = parameter(internal + slot);
+                *node = Self::write_parameter(internal + slot);
                 continue;
             }
             // Whole rows use the exposed relation's field order, including
@@ -1141,7 +1138,7 @@ impl Node {
                     let mut fields = Vec::new();
                     for (slot, name) in columns.iter().enumerate().filter(|(slot, _)| visible(*slot)) {
                         fields.push(if excluded {
-                            parameter(slot)
+                            Self::write_parameter(slot)
                         } else {
                             let name = Self::new(Kind::Ident, vec![]).text(std::str::from_utf8(name).ok()?.to_owned()).value(1);
                             Self::new(Kind::Column, vec![name])
@@ -1154,7 +1151,7 @@ impl Node {
             }
             if let Some([qualifier, field]) = node.column_path() {
                 if qualifier.as_text() == b"excluded" {
-                    *node = parameter(columns.iter().position(|&name| name == field.as_text())?);
+                    *node = Self::write_parameter(columns.iter().position(|&name| name == field.as_text())?);
                     continue;
                 }
             }
@@ -1169,7 +1166,7 @@ impl Node {
         terms.extend(expressions.iter().enumerate().map(|(i, expr)| (expr.copy_subtree(), columns.len() + i)));
         for (column, slot) in terms {
             let op = if nulls_not_distinct { "<=>" } else { "=" };
-            let test = Self::binary(op.into(), column, parameter(slot)).ok()?;
+            let test = Self::binary(op.into(), column, Self::write_parameter(slot)).ok()?;
             predicate = Some(match predicate {
                 None => test,
                 Some(left) => Self::binary("and".into(), left, test).ok()?,
@@ -1240,16 +1237,13 @@ impl Node {
     /// Reuse the VALUES assignment path for one row produced by a SELECT.
     /// Input slots are internal and independent of SQL parameter numbers.
     pub fn insert_parameter_row(&self, width: usize) -> Option<Self> {
-        let parameter = |slot: usize| {
-            Self::new(Kind::Parameter, vec![]).text(format!("${}", slot + 1)).value(slot as u64)
-        };
         if self.kind == Kind::Merge {
             let mut insert = self.children.get(1)?.copy_subtree();
             let rows = insert.children.iter_mut().find(|n| n.kind == Kind::InsertRows)?;
             let mut slot = 0;
             for value in &mut rows.children.first_mut()?.children {
                 if value.kind == Kind::MergeInput {
-                    *value = parameter(slot);
+                    *value = Self::write_parameter(slot);
                     slot += 1;
                 }
             }
@@ -1268,7 +1262,7 @@ impl Node {
                 if item.kind == Kind::InsertInput {
                     let slot = item.value as usize;
                     if slot >= width { return None; }
-                    *item = parameter(slot).at(item.start, item.end);
+                    *item = Self::write_parameter(slot).at(item.start, item.end);
                     used += 1;
                 } else {
                     pending.extend(&mut item.children);
@@ -1276,7 +1270,7 @@ impl Node {
             }
             return (used == width).then_some(insert);
         }
-        let parameters = (0..width).map(parameter).collect();
+        let parameters = (0..width).map(Self::write_parameter).collect();
         let mut children = self.children.iter().filter(|n| n.kind != Kind::InsertQuery)
             .map(Self::copy_subtree).collect::<Vec<_>>();
         children.insert(slot, Self::new(Kind::InsertRows, vec![Self::new(Kind::ValueVector, parameters)]));

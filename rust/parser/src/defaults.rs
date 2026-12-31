@@ -20,8 +20,8 @@ use crate::expression::{
     between_lower, between_upper, binary_left, binary_operator, binary_right, call_arguments,
     call_qualifiers, case_arms, case_condition, case_else, case_has_else, case_has_operand,
     case_operand, case_result, cast_argument, expression_literal, integer_literal_value,
-    is_literal, like_escape, like_has_escape, membership_expressions, membership_source,
-    parenthesized_expression, predicate_subject, unary_operand, unary_operator,
+    is_literal, like_escape, membership_expressions, membership_source,
+    predicate_subject, unary_operand, unary_operator,
 };
 use crate::node::{Kind, Node};
 use crate::numeric::{negative_operand, negative_unsigned_kind, NegativeOperand};
@@ -52,13 +52,6 @@ pub struct DefaultExpression<'a> {
     pub timestamp_precision: u64,
 }
 
-fn unparenthesized(mut node: &Node) -> &Node {
-    while node.kind() == Kind::Parenthesized {
-        node = parenthesized_expression(node);
-    }
-    node
-}
-
 pub fn default_source(node: &Node) -> &Node {
     if node.kind() == Kind::ColumnDefault {
         crate::ddl::column_attribute_expression(node)
@@ -71,7 +64,7 @@ pub fn default_expression(node: &Node) -> DefaultExpression<'_> {
     let column_default = node.kind() == Kind::ColumnDefault;
     let expression = default_source(node);
     let literal_timestamp = column_default && expression.kind() != Kind::Parenthesized;
-    let mut node = unparenthesized(expression);
+    let mut node = expression.unparenthesized();
     let form = if node.kind() == Kind::HiddenDouble {
         DefaultForm::Hidden
     } else if is_literal(node) && node.kind() != Kind::CharsetName {
@@ -100,7 +93,7 @@ pub fn default_expression(node: &Node) -> DefaultExpression<'_> {
                         node = literal;
                         DefaultForm::UnsignedDecimal
                     }
-                    _ if unparenthesized(node).kind() == Kind::Number => DefaultForm::NegateDecimal,
+                    _ if node.unparenthesized().kind() == Kind::Number => DefaultForm::NegateDecimal,
                     _ => DefaultForm::NegateValue,
                 }
             }
@@ -194,7 +187,7 @@ impl<'a> DefaultArguments<'a> {
             Kind::Binary => match index {
                 0 => Some(binary_left(node)),
                 1 => Some(binary_right(node)),
-                2 if like_has_escape(node) => Some(like_escape(node)),
+                2 => like_escape(node),
                 _ => None,
             },
             Kind::In => {

@@ -117,11 +117,7 @@ impl<'a> Unary<'a> {
 }
 
 pub(crate) fn odbc_operand(expression: &Node) -> &Node {
-    let mut operand = &expression.children[0];
-    while operand.kind == Kind::Parenthesized {
-        operand = parenthesized_expression(operand);
-    }
-    operand
+    expression.children[0].unparenthesized()
 }
 
 pub(crate) fn is_literal(expression: &Node) -> bool {
@@ -238,11 +234,8 @@ pub(crate) fn binary_left(expression: &Node) -> &Node {
 pub(crate) fn binary_right(expression: &Node) -> &Node {
     &expression.children[1]
 }
-pub(crate) fn like_has_escape(expression: &Node) -> bool {
-    expression.children.len() == 3
-}
-pub(crate) fn like_escape(expression: &Node) -> &Node {
-    &expression.children[2]
+pub(crate) fn like_escape(expression: &Node) -> Option<&Node> {
+    (expression.children.len() == 3).then(|| &expression.children[2])
 }
 
 pub struct LikeSyntax<'a> {
@@ -266,7 +259,7 @@ impl Node {
         Some(LikeSyntax {
             subject,
             pattern,
-            escape: like_has_escape(node).then(|| like_escape(node)),
+            escape: like_escape(node),
             negated,
             insensitive: matches!(operator, BinaryOperator::ILike | BinaryOperator::NotILike),
             binary_pattern: pattern.kind == Kind::Cast
@@ -975,10 +968,7 @@ impl Node {
     }
 }
 pub fn named_argument_name(argument: &Node) -> &Node {
-    let mut name = &argument.children[0];
-    while name.kind == Kind::Parenthesized {
-        name = parenthesized_expression(name);
-    }
+    let name = argument.children[0].unparenthesized();
     if name.kind == Kind::Column && !name.is_wildcard() && name.children.len() == 1 {
         &name.children[0]
     } else {
@@ -1013,11 +1003,11 @@ pub struct FrameEndpoint<'a> {
 
 impl<'a> WindowSpec<'a> {
     pub fn direct_reference(self) -> bool {
-        child(self.0, Kind::WindowSpec).is_none() && window_has_reference(self.0)
+        child(self.0, Kind::WindowSpec).is_none() && self.reference().is_some()
     }
 
     pub fn reference(self) -> Option<&'a Node> {
-        window_has_reference(self.0).then(|| window_reference(self.0))
+        child(self.0, Kind::Ident)
     }
 
     pub fn partition(self) -> &'a [Node] {
@@ -1029,16 +1019,18 @@ impl<'a> WindowSpec<'a> {
     }
 
     pub fn frame(self) -> Option<WindowFrame<'a>> {
-        let frame = window_has_frame(self.0).then(|| window_frame(self.0))?;
+        let frame = child(child(self.0, Kind::WindowSpec)?, Kind::WindowFrame)?;
         let endpoint = |node| {
             let kind = frame_bound(node);
-            let has_offset = matches!(kind, FrameBound::Preceding | FrameBound::Following);
+            let offset = matches!(kind, FrameBound::Preceding | FrameBound::Following)
+                .then(|| &node.children[0]);
             FrameEndpoint {
-                position: if has_offset { node.children[0].span().start } else { node.span().start },
+                position: offset.unwrap_or(node).span().start,
                 kind,
-                offset: has_offset.then(|| frame_bound_offset(node)),
-                interval_unit: (has_offset && frame_bound_has_unit(node))
-                    .then(|| frame_bound_unit(node)),
+                offset: offset.map(|value| &value.children[0]),
+                interval_unit: offset
+                    .filter(|value| value.children.len() == 2)
+                    .map(|value| &value.children[1]),
             }
         };
         Some(WindowFrame {
@@ -1050,8 +1042,8 @@ impl<'a> WindowSpec<'a> {
                 Some(3) => sql_types::query::FrameExclusion::Ties,
                 _ => sql_types::query::FrameExclusion::NoOthers,
             },
-            start: endpoint(frame_start(frame)),
-            end: frame_has_end(frame).then(|| endpoint(frame_end(frame))),
+            start: endpoint(&frame.children[1]),
+            end: (frame.children.len() == 3).then(|| endpoint(&frame.children[2])),
         })
     }
 }
@@ -1090,23 +1082,11 @@ impl Node {
 pub(crate) fn window_definition(expression: &Node) -> &Node {
     &expression.children[1]
 }
-pub(crate) fn window_has_reference(window: &Node) -> bool {
-    child(window, Kind::Ident).is_some()
-}
-pub(crate) fn window_reference(window: &Node) -> &Node {
-    child(window, Kind::Ident).unwrap()
-}
 pub(crate) fn window_partition(window: &Node) -> &[Node] {
     child(window, Kind::WindowSpec).map_or(&[], |spec| list(spec, Kind::ExprList))
 }
 pub(crate) fn window_order(window: &Node) -> &[Node] {
     child(window, Kind::WindowSpec).map_or(&[], |spec| list(spec, Kind::Order))
-}
-pub(crate) fn window_has_frame(window: &Node) -> bool {
-    child(window, Kind::WindowSpec).is_some_and(|spec| child(spec, Kind::WindowFrame).is_some())
-}
-pub(crate) fn window_frame(window: &Node) -> &Node {
-    child(child(window, Kind::WindowSpec).unwrap(), Kind::WindowFrame).unwrap()
 }
 pub(crate) fn named_window_name(window: &Node) -> &Node {
     &window.children[0]
@@ -1121,15 +1101,6 @@ pub(crate) fn frame_unit(frame: &Node) -> FrameUnit {
         _ => FrameUnit::Range,
     }
 }
-pub(crate) fn frame_start(frame: &Node) -> &Node {
-    &frame.children[1]
-}
-pub(crate) fn frame_has_end(frame: &Node) -> bool {
-    frame.children.len() == 3
-}
-pub(crate) fn frame_end(frame: &Node) -> &Node {
-    &frame.children[2]
-}
 pub(crate) fn frame_bound(bound: &Node) -> FrameBound {
     if bound.value == 1 {
         FrameBound::CurrentRow
@@ -1143,15 +1114,6 @@ pub(crate) fn frame_bound(bound: &Node) -> FrameBound {
             (false, false) => FrameBound::Following,
         }
     }
-}
-pub(crate) fn frame_bound_offset(bound: &Node) -> &Node {
-    &bound.children[0].children[0]
-}
-pub(crate) fn frame_bound_has_unit(bound: &Node) -> bool {
-    bound.children[0].children.len() == 2
-}
-pub(crate) fn frame_bound_unit(bound: &Node) -> &Node {
-    &bound.children[0].children[1]
 }
 pub(crate) fn fulltext_columns(expression: &Node) -> &[Node] {
     list(expression, Kind::MatchColumns)

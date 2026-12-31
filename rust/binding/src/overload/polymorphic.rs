@@ -185,11 +185,7 @@ pub(super) fn specialize(
             None => continue,
         };
         if family.element == Oid::INVALID {
-            return Err(Diagnostic::error(
-                SqlState::DATATYPE_MISMATCH,
-                "could not determine polymorphic type because input has type unknown",
-            )
-            .into());
+            return Err(super::unknown_polymorphic_type().into());
         }
         if matches!(oid, Oid::ANY_RANGE | Oid::ANYCOMPATIBLERANGE) {
             return Err(Diagnostic::error(

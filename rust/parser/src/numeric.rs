@@ -56,13 +56,11 @@ pub(crate) enum NegativeOperand<'a> {
     Other,
 }
 
-pub(crate) fn negative_operand(mut operand: &Node) -> NegativeOperand<'_> {
+pub(crate) fn negative_operand(operand: &Node) -> NegativeOperand<'_> {
     if is_literal(operand) {
         return NegativeOperand::DirectLiteral(operand);
     }
-    while operand.kind == Kind::Parenthesized {
-        operand = parenthesized_expression(operand);
-    }
+    let operand = operand.unparenthesized();
     if operand.kind == Kind::Uint {
         NegativeOperand::ParenthesizedUnsigned(operand)
     } else {

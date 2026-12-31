@@ -18,6 +18,28 @@ use super::{
     SourceName, append_relation, assignment_expression, bind_schema_expression,
 };
 
+fn table_oid_column() -> error::Result<catalog_types::Column> {
+    Ok(catalog_types::Column {
+        id: ::catalog::TABLE_OID_COLUMN,
+        name: ::catalog::TABLE_OID_NAME.as_bytes().to_vec(),
+        visibility: catalog_types::ColumnVisibility::Hidden,
+        width: catalog_types::ColumnWidth::Default,
+        not_null_for_read: true,
+        auto_increment: false,
+        generated: false,
+        column_type: crate::column_type(sql_types::Oid::OID.sql_type(), false)?,
+    })
+}
+
+fn diagnostic_position(error: &error::Error, node: &Node) -> Option<(sql_error::SqlState, usize)> {
+    if let Some(located) = error.downcast_ref::<sql_error::LocatedDiagnostic>() {
+        Some((located.diagnostic.state, located.offset))
+    } else {
+        let report = error.downcast_ref::<sql_error::Diagnostic>()?;
+        Some((report.state, node.span().start))
+    }
+}
+
 /// OLD and NEW are distinct range entries even when the event allows only
 /// one of them. Their indexes are part of the stored condition's contract.
 pub fn bind_trigger_condition(
@@ -33,14 +55,7 @@ pub fn bind_trigger_condition(
     context.view_definition = true;
     let mut tables = RangeTable::default();
     if let Some((mut table, name)) = table {
-        table.columns.push(catalog_types::Column {
-            id: ::catalog::TABLE_OID_COLUMN,
-            name: ::catalog::TABLE_OID_NAME.as_bytes().to_vec(),
-            visibility: catalog_types::ColumnVisibility::Hidden,
-            width: catalog_types::ColumnWidth::Default,
-            not_null_for_read: true, auto_increment: false, generated: false,
-            column_type: crate::column_type(sql_types::Oid::OID.sql_type(), false)?,
-        });
+        table.columns.push(table_oid_column()?);
         for alias in [b"old", b"new"] {
             let source = SourceName {
                 only: false, offset: None, schema: table.schema.clone(), name: name.to_vec(),
@@ -169,25 +184,15 @@ pub fn bind_row_expression(
             return Err(report.into());
         }
     }
-    if generated && node.contains_subquery() {
-        return Err(Diagnostic::error(SqlState::FEATURE_NOT_SUPPORTED,
-            "cannot use subquery in column generation expression").at_offset(node.span().start).into());
-    }
-    if (generated || matches!(usage, Check | Policy | Filter)) && !node.contains_subquery() {
-        check_row_references(node, &table, name, generated)?;
-    }
     let mut table = table;
     if generated || matches!(usage, Check | Policy | Filter) {
-        table.columns.push(catalog_types::Column {
-            id: ::catalog::TABLE_OID_COLUMN,
-            name: ::catalog::TABLE_OID_NAME.as_bytes().to_vec(),
-            visibility: catalog_types::ColumnVisibility::Hidden,
-            width: catalog_types::ColumnWidth::Default,
-            not_null_for_read: true,
-            auto_increment: false,
-            generated: false,
-            column_type: crate::column_type(sql_types::Oid::OID.sql_type(), false)?,
-        });
+        if !node.contains_subquery() {
+            check_row_references(node, &table, name, generated)?;
+        } else if generated {
+            return Err(Diagnostic::error(SqlState::FEATURE_NOT_SUPPORTED,
+                "cannot use subquery in column generation expression").at_offset(node.span().start).into());
+        }
+        table.columns.push(table_oid_column()?);
     }
     if matches!(usage, PartitionKey) && node.contains_subquery() {
         return Err(Diagnostic::error(
@@ -204,14 +209,9 @@ pub fn bind_row_expression(
                 PartitionKey => "partition key expressions",
                 _ => return error,
             };
-            let (state, offset) =
-                if let Some(located) = error.downcast_ref::<sql_error::LocatedDiagnostic>() {
-                    (located.diagnostic.state, located.offset)
-                } else if let Some(report) = error.downcast_ref::<Diagnostic>() {
-                    (report.state, node.span().start)
-                } else {
-                    return error;
-                };
+            let Some((state, offset)) = diagnostic_position(&error, node) else {
+                return error;
+            };
             let kind = match state {
                 SqlState::GROUPING_ERROR => "aggregate",
                 SqlState::WINDOWING_ERROR => "window",
@@ -385,10 +385,7 @@ pub fn bind_scalar_expression(
 ) -> error::Result<query::Expr> {
     use sql_error::{Diagnostic, SqlState};
     context.set_catalog_mode(true);
-    let mut source = node;
-    while source.kind() == parser::NodeKind::Parenthesized {
-        source = parser::expression::parenthesized_expression(source);
-    }
+    let source = node.unparenthesized();
     let (singular, plural, reference) = match usage {
         ScalarUse::ExecuteArgument => {
             if node.contains_subquery() {
@@ -425,11 +422,7 @@ pub fn bind_scalar_expression(
         .into());
     }
     let value = crate::bind_schema_expression(source, &[], context, catalog, true).map_err(|error| {
-        let (state, offset) = if let Some(located) = error.downcast_ref::<sql_error::LocatedDiagnostic>() {
-            (located.diagnostic.state, located.offset)
-        } else if let Some(report) = error.downcast_ref::<Diagnostic>() {
-            (report.state, source.span().start)
-        } else {
+        let Some((state, offset)) = diagnostic_position(&error, source) else {
             return error;
         };
         let report = match state {

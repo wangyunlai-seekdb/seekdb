@@ -81,6 +81,13 @@ enum NoMatch {
     Types,
 }
 
+fn unknown_polymorphic_type() -> Diagnostic {
+    Diagnostic::error(
+        SqlState::DATATYPE_MISMATCH,
+        "could not determine polymorphic type because input has type unknown",
+    )
+}
+
 fn resolution_error(
     catalog: &dyn Builtins,
     error: ResolutionError<error::Error>,
@@ -91,10 +98,7 @@ fn resolution_error(
     let (state, reason) = match error {
         ResolutionError::Catalog(error) => return error,
         ResolutionError::Unsupported => return sql_error::unsupported(),
-        ResolutionError::UnknownPolymorphicType => return Diagnostic::error(
-            SqlState::DATATYPE_MISMATCH,
-            "could not determine polymorphic type because input has type unknown",
-        ).into(),
+        ResolutionError::UnknownPolymorphicType => return unknown_polymorphic_type().into(),
         ResolutionError::Undefined => (SqlState::UNDEFINED_FUNCTION, "does not exist"),
         ResolutionError::Ambiguous => (SqlState::AMBIGUOUS_FUNCTION, "is not unique"),
     };
@@ -412,8 +416,7 @@ pub(super) fn sql_call(
         }
     }
     if array.is_none() && def.args.iter().any(|ty| matches!(ty.oid(), Oid::ANYARRAY | Oid::ANYCOMPATIBLEARRAY)) {
-        return Err(Diagnostic::error(SqlState::DATATYPE_MISMATCH,
-            "could not determine polymorphic type because input has type unknown").into());
+        return Err(unknown_polymorphic_type().into());
     }
     let mut element = match &array {
         Some(ty) => catalog.element_type(ty)?,
@@ -433,8 +436,7 @@ pub(super) fn sql_call(
             }
         }
         if element.is_none() {
-            return Err(Diagnostic::error(SqlState::DATATYPE_MISMATCH,
-                "could not determine polymorphic type because input has type unknown").into());
+            return Err(unknown_polymorphic_type().into());
         }
     }
     let enum_type = def.args.iter().zip(&values).filter(|(ty, _)| ty.oid() == Oid::ANYENUM)
@@ -444,8 +446,7 @@ pub(super) fn sql_call(
         .zip(&def.args)
         .map(|(v, ty)| {
             if ty.oid() == Oid::ANYENUM {
-                let actual = enum_type.clone().ok_or_else(|| Diagnostic::error(
-                    SqlState::DATATYPE_MISMATCH, "could not determine polymorphic type because input has type unknown"))?;
+                let actual = enum_type.clone().ok_or_else(unknown_polymorphic_type)?;
                 coerce(catalog, v, actual, Coercion::Implicit)
             } else if matches!(ty.oid(), Oid::ANYARRAY | Oid::ANYCOMPATIBLEARRAY) {
                 coerce(catalog, v, array.clone().ok_or_else(sql_error::unsupported)?, Coercion::Implicit)
@@ -1606,8 +1607,7 @@ fn bind_window_alias(
             Diagnostic::error(SqlState::UNDEFINED_FUNCTION,format!("function {} with the given arguments does not exist",syntax.name)))?;
         if ty.oid()==Oid::ANYELEMENT {
             if input(&value).is_none(){
-                return Err(Diagnostic::error(SqlState::DATATYPE_MISMATCH,
-                    "could not determine polymorphic type because input has type unknown").into());
+                return Err(unknown_polymorphic_type().into());
             }
             bound.push(value);
         }else{
@@ -1871,8 +1871,7 @@ pub(super) fn bind_function(
                 .collect::<error::Result<Vec<_>>>()?;
         } else if element == Oid::ANYELEMENT {
             let mut types = tail.iter().filter_map(input);
-            let first = types.next().ok_or_else(|| Diagnostic::error(SqlState::DATATYPE_MISMATCH,
-                "could not determine polymorphic type because input has type unknown"))?;
+            let first = types.next().ok_or_else(unknown_polymorphic_type)?;
             if types.any(|ty| ty != first) {
                 return Err(Diagnostic::error(SqlState::DATATYPE_MISMATCH,
                     "arguments declared anyelement are not all alike").into());
@@ -1900,8 +1899,7 @@ pub(super) fn bind_function(
             }
             catalog.require_execute(function.oid)?;
             if inputs.iter().any(|ty| matches!(ty.oid(), Oid::ANYARRAY | Oid::ANYELEMENT)) {
-                return Err(Diagnostic::error(SqlState::DATATYPE_MISMATCH,
-                    "could not determine polymorphic type because input has type unknown").into());
+                return Err(unknown_polymorphic_type().into());
             }
             let args = values.into_iter().zip(inputs)
                 .map(|(value, ty)| if ty.oid() == Oid::ANY { Ok(value) }
@@ -1997,8 +1995,7 @@ fn apply_signature(
                 let element = proc.args.iter().zip(inputs).find_map(|(&kind, &ty)| {
                     matches!(kind, Oid::ANYELEMENT | Oid::ANYENUM | Oid::ANYNONARRAY)
                         .then_some(ty).flatten()
-                }).ok_or_else(|| Diagnostic::error(SqlState::DATATYPE_MISMATCH,
-                    "could not determine polymorphic type because input has type unknown"))?;
+                }).ok_or_else(unknown_polymorphic_type)?;
                 catalog.array_type_oid(element)?.ok_or_else(sql_error::unsupported)?
             }
         },
@@ -2022,12 +2019,7 @@ fn apply_signature(
             };
             *v = anonymous_record(fields)?;
         }
-        values[0].sql_type().ok_or_else(|| {
-            Diagnostic::error(
-                SqlState::DATATYPE_MISMATCH,
-                "could not determine polymorphic type because input has type unknown",
-            )
-        })?
+        values[0].sql_type().ok_or_else(unknown_polymorphic_type)?
     } else if proc.result == Oid::ANYELEMENT
         && matches!(
             proc.implementation,
@@ -2113,11 +2105,7 @@ fn apply_signature(
                 if value.sql_type().is_none()
                     || matches!(&value, Expr::Literal(l) if l.form == LiteralForm::Text)
                 {
-                    return Err(Diagnostic::error(
-                        SqlState::DATATYPE_MISMATCH,
-                        "could not determine polymorphic type because input has type unknown",
-                    )
-                    .into());
+                    return Err(unknown_polymorphic_type().into());
                 }
                 if matches!(proc.implementation, Implementation::Session(
                     sql_types::postgres::routines::SessionFunction::QuoteLiteralAny
@@ -2133,12 +2121,7 @@ fn apply_signature(
                     Ok(value)
                 }
             } else if *target == Oid::ANYARRAY {
-                let ty = array_type.ok_or_else(|| {
-                    Diagnostic::error(
-                        SqlState::DATATYPE_MISMATCH,
-                        "could not determine polymorphic type because input has type unknown",
-                    )
-                })?;
+                let ty = array_type.ok_or_else(unknown_polymorphic_type)?;
                 let target = catalog.declaration(ty)?;
                 coerce(catalog, value, target, Coercion::Implicit)
             } else {
@@ -2146,10 +2129,7 @@ fn apply_signature(
                     let Some(argument) = source.get(i).filter(|_| *target == Oid::REGCLASS) else {
                         return error;
                     };
-                    match error.downcast::<Diagnostic>() {
-                        Ok(report) => report.at_offset(argument.span().start).into(),
-                        Err(other) => other,
-                    }
+                    crate::diagnostic::locate(error, Some(argument.span().start))
                 })
             }
         })

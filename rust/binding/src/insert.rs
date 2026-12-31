@@ -101,13 +101,8 @@ pub(crate) fn bind_insert<'sql>(
                 if let Some(previous) = seen.insert(column.id, partial) {
                     if !previous || !partial {
                         let report = crate::diagnostic::duplicate_column(&column.name);
-                        if context.catalog_types {
-                            return Err(match report.downcast::<sql_error::Diagnostic>() {
-                                Ok(d) => d.at_offset(node.span().start).into(),
-                                Err(other) => other,
-                            });
-                        }
-                        return Err(report);
+                        let offset = context.catalog_types.then(|| node.span().start);
+                        return Err(crate::diagnostic::locate(report, offset));
                     }
                 }
                 Ok(column)
@@ -154,18 +149,21 @@ fn validate_column_assignment(
     let Some(source) = expression.sql_type() else {
         return Ok(());
     };
-    if source.is_composite()
-        && !target.base_type().is_composite()
-        && !target.is_text()
-        && !crate::overload::can_assign(catalog, source.oid(), target.oid())?
-    {
-        return Err(crate::diagnostic::assignment_type(
+    let mismatch = || {
+        Err(crate::diagnostic::assignment_type(
             "column",
             column,
             &catalog.type_label(target.oid())?,
             &catalog.type_label(source.oid())?,
             offset,
-        ));
+        ))
+    };
+    if source.is_composite()
+        && !target.base_type().is_composite()
+        && !target.is_text()
+        && !crate::overload::can_assign(catalog, source.oid(), target.oid())?
+    {
+        return mismatch();
     }
     let Some(element) = target.base_type().record_element() else {
         return Ok(());
@@ -177,13 +175,7 @@ fn validate_column_assignment(
     }
     let Some(domain) = catalog.domain_type(element)? else { return Ok(()) };
     if domain.base_type().record_element().is_some() || domain.base_type().oid().is_true_array() {
-        return Err(crate::diagnostic::assignment_type(
-            "column",
-            column,
-            &catalog.type_label(target.oid())?,
-            &catalog.type_label(source.oid())?,
-            offset,
-        ));
+        return mismatch();
     }
     Ok(())
 }

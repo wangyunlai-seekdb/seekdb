@@ -833,26 +833,11 @@ fn append_derived_table<'sql>(
             ));
         }
     }
-    let rollup = query.grouping.as_ref().is_some_and(|grouping| grouping.rollup);
-    let output_names = query.projection.iter().enumerate().map(|(index, output)| {
-        aliases.get(index).copied().unwrap_or(&output.display_name)
-    });
-    let mut names = OutputNames::new(output_names.clone(), context);
-    let mut columns = Vec::with_capacity(query.projection.len());
-    for (index, (output, name)) in query.projection.iter().zip(output_names).enumerate() {
-        if std::str::from_utf8(name).is_err() {
-            return Ok(None);
-        }
-        // PostgreSQL derives a row type by position. A repeated label is
-        // legal until a reference needs a unique attribute with that name.
-        if !context.catalog_types && !names.insert(name) {
-            return Err(crate::diagnostic::duplicate_column(name));
-        }
-        let Some(column) = query_output_column(output, index, name, rollup) else {
-            return Ok(None);
-        };
-        columns.push(column);
-    }
+    // PostgreSQL derives a row type by position. A repeated label is
+    // legal until a reference needs a unique attribute with that name.
+    let Some(columns) = query_output_columns(&query, &aliases, context, !context.catalog_types)? else {
+        return Ok(None);
+    };
     let (alias, anonymous_id) = if let Some(alias) = alias {
         check_table_alias(scope, &[], alias, context)?;
         (Cow::Borrowed(alias), None)
@@ -1030,6 +1015,33 @@ impl<'a> OutputNames<'a> {
             }
         }
     }
+}
+
+pub(crate) fn query_output_columns(
+    query: &crate::Query<'_>,
+    aliases: &[&[u8]],
+    context: BindingContext<'_>,
+    require_unique_names: bool,
+) -> error::Result<Option<Vec<Column>>> {
+    let rollup = query.grouping.as_ref().is_some_and(|grouping| grouping.rollup);
+    let output_names = query.projection.iter().enumerate().map(|(index, output)| {
+        aliases.get(index).copied().unwrap_or(&output.display_name)
+    });
+    let mut names = OutputNames::new(output_names.clone(), context);
+    let mut columns = Vec::with_capacity(query.projection.len());
+    for (index, (output, name)) in query.projection.iter().zip(output_names).enumerate() {
+        if std::str::from_utf8(name).is_err() {
+            return Ok(None);
+        }
+        if require_unique_names && !names.insert(name) {
+            return Err(crate::diagnostic::duplicate_column(name));
+        }
+        let Some(column) = query_output_column(output, index, name, rollup) else {
+            return Ok(None);
+        };
+        columns.push(column);
+    }
+    Ok(Some(columns))
 }
 
 pub(crate) fn query_output_column(
@@ -1218,19 +1230,10 @@ impl<'sql> JoinInput<'sql> {
         let names: Vec<&[u8]> = match &self.constraint {
             ConstraintInput::On(conditions) => {
                 let namespace = Namespace {
-                    tables: &scope[self.tables.clone()],
-                    hidden_tables: None,
-                    write_target: false,
-                    lateral_limits: &[],
                     rows: Some([left_row.columns.as_slice(), right_row.columns.as_slice()]),
                     full_keys,
-                    output: None,
-                    grouping: None,
-                    query_aggregates: false,
-                    query_windows: false,
-                    named_windows: &[],
-                    set_output: false,
                     query: Some(frame),
+                    ..Namespace::from_tables(&scope[self.tables.clone()])
                 };
                 return conditions
                     .bind(&namespace, context, ColumnScope::On, parameters)

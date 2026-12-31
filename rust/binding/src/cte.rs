@@ -25,7 +25,7 @@ use crate::{
     BindingContext, QueryUse, SetInput, bind_query_block,
     namespace::{QueryScope, defer_host_group_checks},
     set::finish_set,
-    sources::query_output_column,
+    sources::query_output_columns,
     table_name_matches,
     tail::{TailInput, TailScope},
 };
@@ -225,28 +225,7 @@ fn table_columns(
         && (!context.catalog_types || aliases.len() + generated > query.projection.len()) {
         return Err(crate::diagnostic::query_width());
     }
-    let rollup = query
-        .grouping
-        .as_ref()
-        .is_some_and(|grouping| grouping.rollup);
-    let output_names = query.projection.iter().enumerate().map(|(index, output)| {
-        aliases.get(index).copied().unwrap_or(&output.display_name)
-    });
-    let mut implicit_names = crate::sources::OutputNames::new(output_names.clone(), context);
-    let mut columns = Vec::with_capacity(query.projection.len());
-    for (index, (output, name)) in query.projection.iter().zip(output_names).enumerate() {
-        if std::str::from_utf8(name).is_err() {
-            return Ok(None);
-        }
-        if aliases.is_empty() && !implicit_names.insert(name) {
-            return Err(crate::diagnostic::duplicate_column(name));
-        }
-        let Some(column) = query_output_column(output, index, name, rollup) else {
-            return Ok(None);
-        };
-        columns.push(column);
-    }
-    Ok(Some(columns))
+    query_output_columns(query, aliases, context, aliases.is_empty())
 }
 
 fn self_references(query: ParsedQuery<'_>, name: &[u8], context: BindingContext<'_>) -> usize {

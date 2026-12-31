@@ -697,7 +697,7 @@ impl Node {
             names: primary_key_columns(self),
             include: list(self, Kind::IndexInclude),
             hash: primary_key_method(self) == IndexMethod::Hash,
-            comment: primary_key_has_comment(self).then(|| primary_key_comment(self).as_text()),
+            comment: self.children.get(2).filter(|node| node.kind != Kind::Missing).map(Node::as_text),
         })
     }
 }
@@ -1305,10 +1305,10 @@ pub struct TableNameSyntax<'a> {
 
 impl<'a> TableNameSyntax<'a> {
     pub fn from_relation(relation: &'a Node) -> Self {
-        use crate::query::{relation_schema, relation_has_schema, relation_name};
+        let relation = crate::query::RelationName::from_node(relation);
         Self {
-            table: relation_name(relation),
-            schema: relation_has_schema(relation).then(|| relation_schema(relation)),
+            table: relation.name,
+            schema: relation.schema,
         }
     }
 }
@@ -1905,9 +1905,8 @@ impl Node {
     pub fn recycle_object(&self) -> Option<RecycleObjectSyntax<'_>> {
         match self.kind {
             Kind::RestoreTable => Some(RecycleObjectSyntax::Restore {
-                source: TableNameSyntax::from_relation(restore_table_source(self)),
-                target: restore_table_has_target(self)
-                    .then(|| TableNameSyntax::from_relation(restore_table_target(self))),
+                source: TableNameSyntax::from_relation(&self.children[0]),
+                target: self.children.get(1).map(TableNameSyntax::from_relation),
             }),
             Kind::PurgeTable | Kind::PurgeIndex => Some(RecycleObjectSyntax::Purge {
                 name: TableNameSyntax::from_relation(purge_relation(self)),
@@ -1917,16 +1916,6 @@ impl Node {
             _ => None,
         }
     }
-}
-
-pub(crate) fn restore_table_source(node: &Node) -> &Node {
-    &node.children[0]
-}
-pub(crate) fn restore_table_has_target(node: &Node) -> bool {
-    node.children.len() > 1
-}
-pub(crate) fn restore_table_target(node: &Node) -> &Node {
-    &node.children[1]
 }
 
 pub enum AlterIndexSyntax<'a> {
@@ -1965,14 +1954,6 @@ impl Node {
 
 fn index_column_has_direction(node: &Node) -> bool {
     node.children[1].kind != Kind::Missing
-}
-pub(crate) fn primary_key_has_comment(node: &Node) -> bool {
-    node.children
-        .get(2)
-        .is_some_and(|value| value.kind != Kind::Missing)
-}
-pub(crate) fn primary_key_comment(node: &Node) -> &Node {
-    &node.children[2]
 }
 
 pub struct CastSyntax<'a> {
