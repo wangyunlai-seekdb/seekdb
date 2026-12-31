@@ -318,21 +318,6 @@ fn overlaps_array<C: ScalarComparator>(
     }
 }
 
-fn is_number(kind: JsonType) -> bool {
-    matches!(
-        kind,
-        JsonType::Decimal
-            | JsonType::ODecimal
-            | JsonType::Int
-            | JsonType::Uint
-            | JsonType::Double
-            | JsonType::OFloat
-            | JsonType::ODouble
-            | JsonType::OInt
-            | JsonType::OLong
-    )
-}
-
 #[derive(Debug)]
 pub enum OrderError<E> {
     Value(CompareError),
@@ -404,7 +389,7 @@ pub fn order<C: ScalarComparator>(
             2 => return Err(OrderError::UnsupportedTypes),
             _ => {}
         }
-        let result = if is_number(a) {
+        let result = if a.is_number() {
             crate::decimal::compare_values(left, right).map_err(OrderError::Value)?
         } else if a.is_string() {
             left.string_bytes()?.cmp(right.string_bytes()?)

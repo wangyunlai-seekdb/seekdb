@@ -527,20 +527,6 @@ impl Arena {
     }
 }
 
-fn is_number(kind: JsonType) -> bool {
-    matches!(
-        kind,
-        JsonType::Int
-            | JsonType::Uint
-            | JsonType::Double
-            | JsonType::Decimal
-            | JsonType::OInt
-            | JsonType::OLong
-            | JsonType::OFloat
-            | JsonType::ODouble
-            | JsonType::ODecimal
-    )
-}
 fn number(value: BinaryValue<'_>) -> Result<f64> {
     if matches!(value.json_type()?, JsonType::Decimal | JsonType::ODecimal) {
         return Ok(value.decimal()?.to_f64());

@@ -284,7 +284,7 @@ impl<'s, 'v> Evaluator<'s, 'v> {
                         }
                     }
                 }
-                let keys: &[&'static [u8]] = if is_number(kind) {
+                let keys: &[&'static [u8]] = if kind.is_number() {
                     &[
                         b"maximum",
                         b"minimum",
@@ -854,7 +854,7 @@ impl State<'_> {
                 Ok(false)
             }
             b"maximum" | b"minimum" | b"exclusiveMaximum" | b"exclusiveMinimum"
-                if is_number(kind) =>
+                if kind.is_number() =>
             {
                 let ordering = numeric_order(value, self.arena().value(rule)?)?;
                 Ok(match key {
@@ -864,7 +864,7 @@ impl State<'_> {
                     _ => ordering == Ordering::Greater,
                 })
             }
-            b"multipleOf" if is_number(kind) => {
+            b"multipleOf" if kind.is_number() => {
                 if self.arena().is_array(rule) {
                     if scope == RuleScope::Merged {
                         if self.arena().len(rule) == 0 {
@@ -875,7 +875,7 @@ impl State<'_> {
                     }
                     for index in 0..self.arena().len(rule) {
                         let rule = self.arena().element(rule, index)?;
-                        if is_number(self.arena().kind(rule)?)
+                        if self.arena().kind(rule)?.is_number()
                             && !multiple(number(value)?, self.arena().number(rule)?)
                         {
                             return Ok(false);
@@ -1042,22 +1042,16 @@ impl State<'_> {
     }
 }
 fn string_type(kind: JsonType) -> bool {
-    matches!(
-        kind,
-        JsonType::String
-            | JsonType::Date
-            | JsonType::Time
-            | JsonType::Datetime
-            | JsonType::Timestamp
-            | JsonType::MySqlDate
-            | JsonType::MySqlDatetime
-            | JsonType::OBinary
-            | JsonType::OOid
-            | JsonType::ORawHex
-            | JsonType::ORawId
-            | JsonType::ODaySecond
-            | JsonType::OYearMonth
-    )
+    kind.is_string()
+        || matches!(
+            kind,
+            JsonType::Date
+                | JsonType::Time
+                | JsonType::Datetime
+                | JsonType::Timestamp
+                | JsonType::MySqlDate
+                | JsonType::MySqlDatetime
+        )
 }
 fn type_flags(kind: JsonType) -> u64 {
     match kind {
@@ -1066,7 +1060,7 @@ fn type_flags(kind: JsonType) -> u64 {
         JsonType::Object => 32,
         JsonType::Array => 64,
         JsonType::Int | JsonType::Uint | JsonType::OInt => 24,
-        _ if is_number(kind) => 8,
+        _ if kind.is_number() => 8,
         _ if string_type(kind) => 4,
         _ => 0,
     }

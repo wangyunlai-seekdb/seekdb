@@ -699,7 +699,7 @@ impl Builder<'_> {
                 (b"minimum", b"exclusiveMinimum"),
             ] {
                 if let Some(value) = self.arena.get(origin, key) {
-                    if is_number(self.arena.kind(value)?) {
+                    if self.arena.kind(value)?.is_number() {
                         let key = if self
                             .arena
                             .get(origin, exclusive)
@@ -714,7 +714,7 @@ impl Builder<'_> {
                 }
             }
             if let Some(value) = self.arena.get(origin, b"multipleOf") {
-                if is_number(self.arena.kind(value)?) && self.arena.number(value)? >= 0.0 {
+                if self.arena.kind(value)?.is_number() && self.arena.number(value)? >= 0.0 {
                     self.emit(b"multipleOf", value, &containers, composition, terms, map)?;
                 }
             }

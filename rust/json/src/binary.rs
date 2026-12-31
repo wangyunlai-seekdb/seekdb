@@ -104,6 +104,21 @@ impl JsonType {
         Ok(kind)
     }
 
+    pub(crate) fn is_number(self) -> bool {
+        matches!(
+            self,
+            Self::Decimal
+                | Self::ODecimal
+                | Self::Int
+                | Self::Uint
+                | Self::Double
+                | Self::OFloat
+                | Self::ODouble
+                | Self::OInt
+                | Self::OLong
+        )
+    }
+
     pub fn is_string(self) -> bool {
         matches!(
             self,
@@ -520,10 +535,13 @@ impl<'a> BinaryValue<'a> {
         if !self.json_type()?.is_string() || self.is_inline() {
             return Err(BinaryError::new(BinaryErrorKind::InvalidType, self.offset));
         }
-        let (length, payload) = read_vi64(self.bytes, self.offset + 1)?;
-        let length = usize::try_from(length)
-            .map_err(|_| BinaryError::new(BinaryErrorKind::InvalidOffset, payload))?;
+        let (payload, length) = self.string_payload()?;
         read_bytes(self.bytes, payload, length)
+    }
+
+    fn string_payload(&self) -> BinaryResult<(usize, usize)> {
+        let (length, payload) = read_vi64(self.bytes, self.offset + 1)?;
+        Ok((payload, to_usize(length, payload)?))
     }
 
     pub fn opaque_field_type(&self) -> BinaryResult<u16> {
@@ -536,14 +554,17 @@ impl<'a> BinaryValue<'a> {
 
     pub fn opaque_bytes(&self) -> BinaryResult<&'a [u8]> {
         self.opaque_field_type()?;
+        read_bytes(self.bytes, self.offset + 11, self.opaque_length()?)
+    }
+
+    fn opaque_length(&self) -> BinaryResult<usize> {
         let length = i64::from_le_bytes(
             read_bytes(self.bytes, self.offset + 3, 8)?
                 .try_into()
                 .expect("eight bytes were requested"),
         );
-        let length = usize::try_from(length)
-            .map_err(|_| BinaryError::new(BinaryErrorKind::InvalidOffset, self.offset + 3))?;
-        read_bytes(self.bytes, self.offset + 11, length)
+        usize::try_from(length)
+            .map_err(|_| BinaryError::new(BinaryErrorKind::InvalidOffset, self.offset + 3))
     }
 
     fn validate_scalar(&self) -> BinaryResult<()> {
@@ -578,16 +599,8 @@ impl<'a> BinaryValue<'a> {
                 self.decimal()?;
                 Ok(())
             }
-            JsonType::String
-            | JsonType::OBinary
-            | JsonType::OOid
-            | JsonType::ORawHex
-            | JsonType::ORawId
-            | JsonType::ODaySecond
-            | JsonType::OYearMonth => {
-                let (length, payload) = read_vi64(self.bytes, self.offset + 1)?;
-                let length = usize::try_from(length)
-                    .map_err(|_| BinaryError::new(BinaryErrorKind::InvalidOffset, payload))?;
+            _ if kind.is_string() => {
+                let (payload, length) = self.string_payload()?;
                 read_bytes(self.bytes, payload, length)?;
                 Ok(())
             }
@@ -709,23 +722,17 @@ fn plan_binary_value(
     }
 }
 
-fn scalar_binary_size(value: BinaryValue<'_>) -> BinaryResult<u64> {
-    let size = match value.json_type()? {
-        JsonType::Null | JsonType::Boolean => {
-            if value.json_type()? == JsonType::Boolean {
-                value.boolean()?;
-            }
-            1
-        }
-        JsonType::Int | JsonType::Uint | JsonType::OInt | JsonType::OLong => {
-            match value.number()? {
-                Number::I64(number) => vi64_len(number as u64),
-                Number::U64(number) => vi64_len(number),
-                Number::F64(_) => {
-                    return Err(BinaryError::new(BinaryErrorKind::InvalidType, value.offset))
-                }
-            }
-        }
+fn integer_encoding(value: BinaryValue<'_>) -> BinaryResult<u64> {
+    match value.number()? {
+        Number::I64(number) => Ok(number as u64),
+        Number::U64(number) => Ok(number),
+        Number::F64(_) => Err(BinaryError::new(BinaryErrorKind::InvalidType, value.offset)),
+    }
+}
+
+// These scalar payloads are copied verbatim during serialization.
+fn copied_scalar_size(value: BinaryValue<'_>, kind: JsonType) -> BinaryResult<usize> {
+    match kind {
         JsonType::Double
         | JsonType::ODouble
         | JsonType::Time
@@ -734,49 +741,38 @@ fn scalar_binary_size(value: BinaryValue<'_>) -> BinaryResult<u64> {
         | JsonType::Timestamp
         | JsonType::ODate
         | JsonType::OTimestamp
-        | JsonType::OTimestampTz => 8,
-        JsonType::OFloat | JsonType::Date | JsonType::MySqlDate | JsonType::JsonDateExt => 4,
-        JsonType::Decimal | JsonType::ODecimal => value.decimal()?.serialized_size() as u64,
-        JsonType::String
-        | JsonType::OBinary
-        | JsonType::OOid
-        | JsonType::ORawHex
-        | JsonType::ORawId
-        | JsonType::ODaySecond
-        | JsonType::OYearMonth => {
-            let (length, payload) = read_vi64(value.bytes, value.offset + 1)?;
-            let length = to_usize(length, payload)?;
-            (payload - value.offset + length) as u64
+        | JsonType::OTimestampTz => Ok(8),
+        JsonType::OFloat | JsonType::Date | JsonType::MySqlDate | JsonType::JsonDateExt => Ok(4),
+        JsonType::Decimal | JsonType::ODecimal => Ok(value.decimal()?.serialized_size()),
+        _ if kind.is_string() => {
+            let (payload, length) = value.string_payload()?;
+            Ok(payload - value.offset + length)
         }
-        JsonType::Opaque => {
-            let length = i64::from_le_bytes(
-                read_bytes(value.bytes, value.offset + 3, 8)?
-                    .try_into()
-                    .expect("eight bytes were requested"),
-            );
-            let length = usize::try_from(length)
-                .map_err(|_| BinaryError::new(BinaryErrorKind::InvalidOffset, value.offset + 3))?;
-            11usize
-                .checked_add(length)
-                .ok_or_else(|| BinaryError::new(BinaryErrorKind::InvalidOffset, value.offset))?
-                as u64
-        }
-        _ => return Err(BinaryError::new(BinaryErrorKind::InvalidType, value.offset)),
-    };
-    if !value.is_inline()
-        && !matches!(
-            value.json_type()?,
-            JsonType::Null
-                | JsonType::Boolean
-                | JsonType::Int
-                | JsonType::Uint
-                | JsonType::OInt
-                | JsonType::OLong
-        )
-    {
-        read_bytes(value.bytes, value.offset, to_usize(size, value.offset)?)?;
+        JsonType::Opaque => 11usize
+            .checked_add(value.opaque_length()?)
+            .ok_or_else(|| BinaryError::new(BinaryErrorKind::InvalidOffset, value.offset)),
+        _ => Err(BinaryError::new(BinaryErrorKind::InvalidType, value.offset)),
     }
-    Ok(size)
+}
+
+fn scalar_binary_size(value: BinaryValue<'_>) -> BinaryResult<u64> {
+    match value.json_type()? {
+        JsonType::Null => Ok(1),
+        JsonType::Boolean => {
+            value.boolean()?;
+            Ok(1)
+        }
+        JsonType::Int | JsonType::Uint | JsonType::OInt | JsonType::OLong => {
+            Ok(vi64_len(integer_encoding(value)?))
+        }
+        kind => {
+            let size = copied_scalar_size(value, kind)?;
+            if !value.is_inline() {
+                read_bytes(value.bytes, value.offset, size)?;
+            }
+            Ok(size as u64)
+        }
+    }
 }
 
 fn write_planned_value(
@@ -873,74 +869,20 @@ fn write_planned_value(
 }
 
 fn write_scalar_value(output: &mut Vec<u8>, value: BinaryValue<'_>) -> BinaryResult<()> {
-    let kind = value.json_type()?;
-    match kind {
+    match value.json_type()? {
         JsonType::Null => output.push(NULL),
         JsonType::Boolean => output.push(u8::from(value.boolean()?)),
         JsonType::Int | JsonType::Uint | JsonType::OInt | JsonType::OLong => {
-            let number = value.number()?;
-            let encoded = match number {
-                Number::I64(number) => number as u64,
-                Number::U64(number) => number,
-                Number::F64(_) => {
-                    return Err(BinaryError::new(BinaryErrorKind::InvalidType, value.offset))
-                }
-            };
-            push_vi64(output, encoded);
+            push_vi64(output, integer_encoding(value)?);
         }
-        JsonType::Double | JsonType::ODouble => {
-            output.extend_from_slice(read_bytes(value.bytes, value.offset, 8)?);
-        }
-        JsonType::OFloat => {
-            output.extend_from_slice(read_bytes(value.bytes, value.offset, 4)?);
-        }
-        JsonType::Decimal | JsonType::ODecimal => {
-            let size = value.decimal()?.serialized_size();
+        kind => {
+            let size = copied_scalar_size(value, kind)?;
             output.extend_from_slice(read_bytes(value.bytes, value.offset, size)?);
-        }
-        JsonType::String
-        | JsonType::OBinary
-        | JsonType::OOid
-        | JsonType::ORawHex
-        | JsonType::ORawId
-        | JsonType::ODaySecond
-        | JsonType::OYearMonth => {
-            let (length, payload) = read_vi64(value.bytes, value.offset + 1)?;
-            let length = to_usize(length, payload)?;
-            let bytes = read_bytes(value.bytes, value.offset, payload - value.offset + length)?;
-            output.extend_from_slice(bytes);
-        }
-        JsonType::Object | JsonType::Array => {
-            return Err(BinaryError::new(BinaryErrorKind::InvalidType, value.offset))
-        }
-        JsonType::Opaque => {
-            let length = i64::from_le_bytes(
-                read_bytes(value.bytes, value.offset + 3, 8)?
-                    .try_into()
-                    .expect("eight bytes were requested"),
-            );
-            let length = usize::try_from(length)
-                .map_err(|_| BinaryError::new(BinaryErrorKind::InvalidOffset, value.offset + 3))?;
-            let size = 11usize
-                .checked_add(length)
-                .ok_or_else(|| BinaryError::new(BinaryErrorKind::InvalidOffset, value.offset))?;
-            output.extend_from_slice(read_bytes(value.bytes, value.offset, size)?);
-        }
-        JsonType::Date | JsonType::MySqlDate | JsonType::JsonDateExt => {
-            output.extend_from_slice(read_bytes(value.bytes, value.offset, 4)?);
-        }
-        JsonType::Time
-        | JsonType::Datetime
-        | JsonType::MySqlDatetime
-        | JsonType::Timestamp
-        | JsonType::ODate
-        | JsonType::OTimestamp
-        | JsonType::OTimestampTz => {
-            output.extend_from_slice(read_bytes(value.bytes, value.offset, 8)?);
         }
     }
     Ok(())
 }
+
 pub fn serialize_value(value: BinaryValue<'_>) -> BinaryResult<Vec<u8>> {
     serialize_value_in_order(value, value.lexicographical())
 }
