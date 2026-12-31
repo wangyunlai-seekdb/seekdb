@@ -22,6 +22,7 @@
 
 pub(crate) mod buffer;
 mod codec;
+mod keys;
 mod partition;
 mod run;
 
@@ -44,6 +45,7 @@ use crate::operator::memory::retained_bytes;
 pub(crate) use codec::RowCodec;
 pub(crate) use partition::{PartitionMeta, PartitionSpec};
 pub(crate) use run::{MergeHeap, RunReader, RunWriter};
+pub(crate) use keys::SpillKeySet;
 
 /// Block size for spill files. Kept as a code constant because PostgreSQL
 /// does not expose an equivalent GUC.
@@ -740,7 +742,7 @@ impl SpillPartition {
     /// file: where an earlier reader stopped (`SpillReader::position`).
     pub fn reader_from(&mut self, offset: u64) -> Result<SpillReader<'_>, Error> {
         self.flush()?;
-        Ok(SpillReader { partition: self, pos: offset })
+        Ok(SpillReader { partition: self, pos: offset, window: Vec::new(), window_start: 0 })
     }
 
     /// This file's I/O so far, without run or partition counts.
@@ -786,6 +788,10 @@ impl Drop for SpillPartition {
 pub(crate) struct SpillReader<'a> {
     partition: &'a mut SpillPartition,
     pos: u64,
+    // Read-ahead window of `next_batch`; `next_row` reads its frames
+    // exactly, as the hash operators' replay always has.
+    window: Vec<u8>,
+    window_start: u64,
 }
 
 impl SpillReader<'_> {
@@ -797,7 +803,8 @@ impl SpillReader<'_> {
 
     /// Up to `max` rows within `bytes` of frame data, or `None` once the
     /// file is exhausted. A row is never split across batches, so a batch
-    /// may exceed `bytes` by its last row.
+    /// may exceed `bytes` by its last row. Frames come through a block-sized
+    /// read-ahead window, so a batch costs one read per 64 KiB.
     pub fn next_batch(
         &mut self,
         codec: &RowCodec,
@@ -807,12 +814,32 @@ impl SpillReader<'_> {
         let mut rows = Vec::new();
         let mut read = 0usize;
         while rows.len() < max && read < bytes {
-            let start = self.pos;
-            let Some(row) = self.next_row(codec)? else { break };
-            read = read.saturating_add((self.pos - start) as usize);
-            rows.push(row);
+            let Some(frame) = self.next_frame()? else { break };
+            read = read.saturating_add(frame.len());
+            rows.push(codec.decode(&frame)?);
         }
         Ok((!rows.is_empty()).then_some(rows))
+    }
+
+    /// The encoded bytes of the next frame, through the window.
+    fn next_frame(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        if self.pos >= self.partition.length {
+            return Ok(None);
+        }
+        let length = self.partition.length;
+        let header = resident(self.partition, &mut self.window, &mut self.window_start, self.pos, 4, length)?
+            .try_into()
+            .map_err(|_| Error::InvalidRow)?;
+        let len = u64::from(u32::from_le_bytes(header));
+        let remaining = length.checked_sub(self.pos + 4).ok_or(Error::InvalidRow)?;
+        if len > remaining {
+            return Err(Error::InvalidRow);
+        }
+        let len = usize::try_from(len).map_err(|_| Error::InvalidRow)?;
+        let frame = resident(self.partition, &mut self.window, &mut self.window_start, self.pos + 4, len, length)?.to_vec();
+        self.pos += 4 + len as u64;
+        self.partition.count_row_read();
+        Ok(Some(frame))
     }
 
     pub fn next_row(&mut self, codec: &RowCodec) -> Result<Option<Vec<ScalarValue>>, Error> {
@@ -841,6 +868,34 @@ impl SpillReader<'_> {
         self.partition.count_row_read();
         Ok(Some(codec.decode(&bytes)?))
     }
+}
+
+/// Borrow `[offset, offset + len)` through the read-ahead window, refilling
+/// it with one block (or the range itself, if larger) when it does not hold
+/// the range.
+pub(super) fn resident<'a>(
+    file: &mut SpillPartition,
+    window: &'a mut Vec<u8>,
+    window_start: &mut u64,
+    offset: u64,
+    len: usize,
+    length: u64,
+) -> Result<&'a [u8], Error> {
+    let end = offset.checked_add(len as u64).ok_or(Error::InvalidRow)?;
+    if offset >= *window_start && end <= window_start.saturating_add(window.len() as u64) {
+        let start = usize::try_from(offset - *window_start).map_err(|_| Error::InvalidRow)?;
+        return window.get(start..start.checked_add(len).ok_or(Error::InvalidRow)?).ok_or(Error::InvalidRow);
+    }
+    let remaining = usize::try_from(length.checked_sub(offset).ok_or(Error::InvalidRow)?)
+        .map_err(|_| Error::InvalidRow)?;
+    let want = SPILL_BLOCK_SIZE.max(len).min(remaining);
+    window
+        .try_reserve_exact(want.saturating_sub(window.len()))
+        .map_err(|_| Error::SpillMemory)?;
+    window.resize(want, 0);
+    file.read_exact_at(offset, window)?;
+    *window_start = offset;
+    window.get(..len).ok_or(Error::InvalidRow)
 }
 
 fn io_error(error: io::Error) -> Error {

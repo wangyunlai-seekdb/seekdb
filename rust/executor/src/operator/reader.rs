@@ -68,6 +68,38 @@ pub struct RecursiveStats {
     /// The frontier queue at its largest, and the temporary file it
     /// spilled to once it passed `work_mem`.
     pub working_table: WorkingTable,
+    /// The `UNION` deduplication set.
+    pub dedup: HashedSet,
+    /// The index of the fixed relation in an indexed recursion, when the
+    /// plan has one.
+    pub index: Option<HashedSet>,
+}
+
+/// A hash set or hash index of a recursive union under ANALYZE: its size,
+/// the partitions it spilled into and the temporary-file I/O.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct HashedSet {
+    /// Distinct keys, or the rows of an index.
+    pub rows: u64,
+    /// Hash partitions once spilled; zero while in memory.
+    pub partitions: usize,
+    /// The most the resident keys retained.
+    pub memory_bytes: usize,
+    /// Bytes of the partition files.
+    pub disk_bytes: u64,
+    pub spill: super::spill::SpillStats,
+}
+
+impl HashedSet {
+    /// Fold in a set measured over another pass of the node.
+    pub fn merge(&mut self, other: &Self) {
+        self.rows = self.rows.max(other.rows);
+        self.partitions = self.partitions.max(other.partitions);
+        self.memory_bytes = self.memory_bytes.max(other.memory_bytes);
+        self.disk_bytes = self.disk_bytes.max(other.disk_bytes);
+        self.spill.add(&other.spill);
+        self.spill.spilled |= other.spill.spilled;
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -392,6 +424,14 @@ impl PlanMetrics {
         total.produced += sample.produced;
         total.rejected += sample.rejected;
         total.working_table.merge(&sample.working_table);
+        total.dedup.merge(&sample.dedup);
+        total.index = match (total.index, sample.index) {
+            (Some(mut total), Some(sample)) => {
+                total.merge(&sample);
+                Some(total)
+            }
+            (None, sample) | (sample, None) => sample,
+        };
     }
 
     pub fn recursive<T, I>(&self, node: &physical_plan::Operator<T, I>) -> Option<RecursiveStats> {

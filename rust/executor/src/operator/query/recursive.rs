@@ -12,43 +12,201 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Breadth-first recursive UNION for a filtered projection of the work table.
+//! Breadth-first recursive UNION for a filtered projection of the work
+//! table.
+//!
+//! The frontier (`queue::WorkQueue`) holds the rows waiting to be
+//! expanded, in level order; every level is produced by expanding the one
+//! before it. A `UNION` checks each produced row against the
+//! deduplication set (`SpillKeySet`) before emitting and queueing it.
+//! While that set is in memory, rows are emitted as they are produced.
+//! Once it spilled, the candidates of a level are first written to their
+//! hash partitions (`Stage::Collect`) and then checked and emitted
+//! partition by partition (`Stage::Replay`), so every partition of the
+//! set is read once per level. An indexed recursion whose index
+//! (`lookup::Lookup`) spilled groups the level's work rows by the index
+//! partition of their probe key the same way (`Frontier::Probing`).
+mod lookup;
 mod queue;
 
 use super::*;
+use lookup::Lookup;
 use physical_expr::PhysicalExpr;
 use queue::{WorkQueue, WorkRow};
-use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
-type Lookup = std::collections::BTreeMap<i64, Vec<Vec<ScalarValue>>>;
+use crate::operator::spill::{PartitionMeta, PartitionSpec, RowCodec, SpillPartition, SpillStats, SpilledRows};
+use crate::operator::spill::SpillKeySet as Dedup;
 
-// Keep the cursor loan and its borrowed rows local. Only owned values
-// outlive the scan and can be read by later recursive pulls.
-fn build_lookup<C: Cursor>(
-    mut scan: C,
-    layout: &RowLayout,
-    key: usize,
-    check: &dyn Fn() -> Result<(), C::Error>,
-    indexed: &mut crate::operator::memory::Reservation,
-    mut stats: Option<&mut crate::operator::RecursiveStats>,
-) -> Result<Lookup, C::Error>
-where
-    C::Error: From<Error> + From<crate::operator::MemoryLimit>,
-{
-    let mut index = Lookup::new();
-    if let Some(sample) = &mut stats { sample.base.loops += 1; }
-    while let Some(row) = scan.advance()? {
-        check()?;
-        if let Some(sample) = &mut stats { sample.base.rows += 1; }
-        let row = row.into_row_values(layout).map_err(Error::from)?;
-        let value = row.get(key).ok_or(Error::MissingInput)?.as_i64().map_err(Error::from)?;
-        if let Some(k) = value {
-            indexed.grow(row_bytes(&row) + size_of::<i64>() + size_of::<Vec<Vec<ScalarValue>>>())?;
-            index.entry(k).or_default().push(row);
+/// Work rows read back from a probe partition per batch.
+const PROBE_ROWS: usize = 64;
+
+/// One spilled partition read in batches from where the last one ended.
+struct Partition {
+    index: usize,
+    file: SpillPartition,
+    position: u64,
+    opened: bool,
+}
+
+impl Partition {
+    fn next_batch(&mut self, codec: &RowCodec, max: usize) -> Result<Option<Vec<Vec<ScalarValue>>>, Error> {
+        if self.position >= self.file.length() {
+            return Ok(None);
         }
+        let mut reader = self.file.reader_from(self.position)?;
+        let batch = reader.next_batch(codec, max, usize::MAX)?;
+        self.position = reader.position();
+        Ok(batch)
     }
-    Ok(index)
+}
+
+/// The non-empty partitions of a distributed level, in index order.
+fn partitions(files: Vec<(SpillPartition, PartitionMeta, PartitionSpec)>) -> VecDeque<Partition> {
+    files
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, meta, _))| meta.rows != 0)
+        .map(|(index, (file, _, _))| Partition { index, file, position: 0, opened: false })
+        .collect()
+}
+
+/// How the rows of the level in progress reach the deduplication set.
+enum Stage {
+    /// Below `work_mem` every row is checked and emitted as produced.
+    Stream,
+    /// The set spilled: the candidates of the level are written to their
+    /// hash partitions while the frontier is expanded.
+    Collect(SpilledRows),
+    /// ...and checked and emitted partition by partition afterwards, at
+    /// `level` of the recursion.
+    Replay { level: i64, partitions: VecDeque<Partition> },
+}
+
+/// Where the next work row of the level comes from.
+enum Frontier {
+    /// The queue, in arrival order.
+    Queue,
+    /// The level's rows grouped by the index partition of their probe key,
+    /// so each partition of the index is read once per level.
+    Probing { partitions: VecDeque<Partition>, pending: VecDeque<WorkRow>, codec: RowCodec },
+}
+
+/// The store and quota every temporary file of this node is created from.
+fn files(memory: &MemoryBudget) -> Result<(Arc<crate::operator::spill::SpillStore>, crate::operator::spill::SpillQuota), Error> {
+    memory.spill_store.clone().zip(memory.spill.clone()).ok_or(Error::InvalidProgram)
+}
+
+/// The file form of a work row, as `WorkQueue::encode` writes it.
+fn work_row(mut values: Vec<ScalarValue>) -> Result<WorkRow, Error> {
+    let probe = values.pop().ok_or(Error::InvalidRow)?.as_i64()?;
+    let level = values.pop().ok_or(Error::InvalidRow)?.as_i64()?.ok_or(Error::InvalidRow)?;
+    Ok(WorkRow { values, level, probe })
+}
+
+/// The next work row of the level in progress. A level boundary orders
+/// the level by probe key while the index is in memory, or groups it into
+/// probe partitions once the index spilled. `None` once the level's rows
+/// are exhausted: the rows behind them belong to the next level, or the
+/// queue is empty.
+#[allow(clippy::too_many_arguments)]
+fn take_work_row<E>(
+    work: &mut WorkQueue,
+    frontier: &mut Frontier,
+    index: &mut Option<Lookup>,
+    expanding: &mut Option<i64>,
+    memory: &MemoryBudget,
+    check: &dyn Fn() -> Result<(), E>,
+    mut stats: Option<&mut crate::operator::RecursiveStats>,
+) -> Result<Option<WorkRow>, E>
+where
+    E: From<Error> + From<ReadInterruption>,
+{
+    loop {
+        check()?;
+        let mut exhausted = false;
+        if let Frontier::Probing { partitions, pending, codec } = frontier {
+            if let Some(row) = pending.pop_front() {
+                if let Some(sample) = &mut stats {
+                    sample.work.rows += 1;
+                }
+                return Ok(Some(row));
+            }
+            match partitions.front_mut() {
+                Some(partition) => {
+                    if !partition.opened {
+                        partition.opened = true;
+                        if let (Some(index), Some(sample)) = (index.as_mut(), stats.as_deref_mut()) {
+                            let read = index.resident(partition.index)?;
+                            sample.base.loops += 1;
+                            sample.base.rows += read;
+                        }
+                    }
+                    match partition.next_batch(codec, PROBE_ROWS)? {
+                        Some(batch) => {
+                            for row in batch {
+                                pending.push_back(work_row(row)?);
+                            }
+                        }
+                        None => {
+                            partitions.pop_front();
+                        }
+                    }
+                    continue;
+                }
+                None => exhausted = true,
+            }
+        }
+        if exhausted {
+            *frontier = Frontier::Queue;
+        }
+        let Some(level) = work.front()?.map(|row| row.level) else {
+            return Ok(None);
+        };
+        if *expanding == Some(level) {
+            let row = work.pop_front()?.ok_or(Error::MissingInput)?;
+            if let Some(sample) = &mut stats {
+                sample.work.rows += 1;
+            }
+            return Ok(Some(row));
+        }
+        *expanding = Some(level);
+        if !index.as_ref().is_some_and(Lookup::spilled) {
+            // At a level boundary no successors of this level have been
+            // queued yet. Keep equal-key peers stable; a level on disk is
+            // ordered as it reads back.
+            if index.is_some() {
+                work.sort_level(level);
+            }
+            continue;
+        }
+        let spec = index.as_ref().map_or_else(|| PartitionSpec::new(0), Lookup::spec);
+        let (store, quota) = files(memory)?;
+        let mut buckets = SpilledRows::open(&store, &quota, work.file_layout(), spec)?;
+        let mut encoded = Vec::new();
+        while work.front()?.is_some_and(|row| row.level == level) {
+            check()?;
+            let row = work.pop_front()?.ok_or(Error::MissingInput)?;
+            WorkQueue::encode(&row, &mut encoded);
+            buckets.write(&encoded, row.probe.map_or(0, lookup::hash))?;
+        }
+        let codec = RowCodec::new(work.file_layout().clone());
+        *frontier = Frontier::Probing { partitions: partitions(buckets.into_partitions()?), pending: VecDeque::new(), codec };
+    }
+}
+
+/// The level's candidates are complete: check them against the
+/// deduplication set partition by partition. False when the level left no
+/// candidate: the recursion is over.
+fn close_level(stage: &mut Stage, level: i64) -> Result<bool, Error> {
+    if let Stage::Collect(rows) = std::mem::replace(stage, Stage::Stream) {
+        let partitions = partitions(rows.into_partitions()?);
+        let candidates = !partitions.is_empty();
+        *stage = Stage::Replay { level, partitions };
+        return Ok(candidates);
+    }
+    Ok(true)
 }
 
 pub(super) fn iterate<R: StatementReader>(
@@ -71,10 +229,9 @@ pub(super) fn iterate<R: StatementReader>(
     let base = joined.map(|(_, table)| reader.prepare(table)).transpose()?;
     let mut cursor = None;
     let mut index = None;
-    let mut indexed = memory.reserve();
     let mut matches = None;
     let mut next_match = 0;
-    let mut ordered_level = None;
+    let mut expanding = None;
     let mut current = Vec::new();
     // One invocation per rescan. Queue the anchor before expanding any
     // row, and put each successor behind all remaining rows of its level.
@@ -84,19 +241,81 @@ pub(super) fn iterate<R: StatementReader>(
     if layout.len() != width + traversal.map_or(0, |state| state.width()) {
         return Err(Error::InvalidProgram.into());
     }
-    let mut seen = HashSet::new();
-    let mut retained = memory.reserve();
+    let mut dedup = Dedup::new(memory);
+    let codec = RowCodec::new(layout.clone());
+    let mut stage = Stage::Stream;
+    let mut frontier = Frontier::Queue;
+    // Temporary-file I/O of the candidate partitions of the levels that
+    // were replayed.
+    let mut candidate_io = SpillStats::default();
     let mut key = Vec::new();
     let mut seeding = true;
     let outer = eval.outer.unwrap_or_default();
     let mut inputs = outer.to_vec();
-    run(&mut |max| loop {
+    run(&mut |limit| loop {
         check()?;
+        let max = limit.get();
+        // The candidates of the expanded level, partition by partition.
+        if let Stage::Replay { level, partitions } = &mut stage {
+            let mut output = Vec::new();
+            let mut done = false;
+            while output.len() < max && !done {
+                check()?;
+                let Some(partition) = partitions.front_mut() else {
+                    done = true;
+                    break;
+                };
+                let Some(batch) = partition.next_batch(&codec, max - output.len())? else {
+                    let finished = partitions.pop_front().ok_or(Error::MissingInput)?;
+                    candidate_io.add(&finished.file.summary());
+                    continue;
+                };
+                for row in batch {
+                    key.clear();
+                    for field in &row {
+                        crate::operator::groups::append_field_key(&mut key, field)?;
+                    }
+                    if !dedup.insert(&key)? {
+                        continue;
+                    }
+                    if traversal.is_none_or(|t| t.expandable(&row)) {
+                        let probe = match lookup {
+                            Some((_, slot)) => row.get(slot).ok_or(Error::MissingInput)?.as_i64().map_err(Error::from)?,
+                            None => None,
+                        };
+                        let values = row.clone();
+                        work.push_back(WorkRow { values, level: *level, probe })?;
+                    }
+                    output.push(row);
+                }
+            }
+            if done {
+                if dedup.overloaded() {
+                    dedup.rebalance()?;
+                }
+                let (store, quota) = files(memory)?;
+                stage = Stage::Collect(SpilledRows::open(&store, &quota, layout, dedup.spec())?);
+            }
+            if !output.is_empty() {
+                return Ok(Some(output));
+            }
+            if !done {
+                continue;
+            }
+        }
+        // Produce the next candidate rows by expanding the frontier.
         let batch = if seeding {
-            let Some(rows) = anchor(max)? else {
+            let Some(rows) = anchor(limit)? else {
                 // LIMIT can stop on the anchor without ever entering this scan.
-                if let Some(sample) = &mut stats { sample.work.loops += 1; }
+                if let Some(sample) = &mut stats {
+                    sample.work.loops += 1;
+                }
                 seeding = false;
+                // Rows of the anchor that the deduplication set collected
+                // are level 0 like the ones it emitted.
+                if matches!(stage, Stage::Collect(_)) && !close_level(&mut stage, 0)? {
+                    return Ok(None);
+                }
                 continue;
             };
             rows
@@ -106,37 +325,42 @@ pub(super) fn iterate<R: StatementReader>(
                 // Resume the same scan across pulls: the current work row
                 // is paired with every match before the next row is taken.
                 if current.is_empty() {
-                    let Some(level) = work.front()?.map(|row| row.level) else { return Ok(None) };
+                    // The index is built before the first work row so that
+                    // the level's rows are grouped by its partitions.
                     if let Some((key, _)) = lookup {
                         if index.is_none() {
                             let scan = reader.scan(table, ScanBounds::Full)?;
-                            index = Some(build_lookup(scan, R::layout(table), key, check, &mut indexed, stats.as_deref_mut())?);
-                        }
-                        if ordered_level != Some(level) {
-                            // At a level boundary no successors of this level
-                            // have been queued yet. Keep equal-key peers stable;
-                            // a level on disk is ordered as it reads back.
-                            ordered_level = Some(level);
-                            work.sort_level(level);
+                            index = Some(Lookup::build(scan, R::layout(table), key, check, memory, stats.as_deref_mut().map(|sample| &mut sample.base))?);
                         }
                     }
-                    let WorkRow { values: row, level, probe } = work.pop_front()?.ok_or(Error::MissingInput)?;
-                    if let Some(sample) = &mut stats { sample.work.rows += 1; }
-                    depth = level.checked_add(1).ok_or(Error::ProgramLimit)?;
-                    if lookup.is_some() {
-                        matches = probe;
-                        next_match = 0;
-                    } else {
+                    let Some(row) = take_work_row(&mut work, &mut frontier, &mut index, &mut expanding, memory, &check, stats.as_deref_mut())? else {
+                        if matches!(stage, Stage::Collect(_)) {
+                            if !close_level(&mut stage, depth)? {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                        return Ok(None);
+                    };
+                    matches = row.probe;
+                    next_match = 0;
+                    depth = row.level.checked_add(1).ok_or(Error::ProgramLimit)?;
+                    if lookup.is_none() {
                         cursor = Some(reader.scan(table, ScanBounds::Full)?);
-                        if let Some(sample) = &mut stats { sample.base.loops += 1; }
+                        if let Some(sample) = &mut stats {
+                            sample.base.loops += 1;
+                        }
                     }
-                    current = row;
+                    current = row.values;
                 }
                 let values = if lookup.is_some() {
-                    let index = index.as_ref().ok_or(Error::MissingInput)?;
-                    let item = matches.and_then(|k| index.get(&k)).and_then(|rows| rows.get(next_match));
+                    let index = index.as_mut().ok_or(Error::MissingInput)?;
+                    let item = match matches {
+                        Some(k) => index.get(k)?.get(next_match).cloned(),
+                        None => None,
+                    };
                     next_match += 1;
-                    item.cloned()
+                    item
                 } else {
                     cursor.as_mut().ok_or(Error::MissingInput)?.advance()?
                         .map(|row| row.into_row_values(R::layout(table))).transpose().map_err(Error::from)?
@@ -147,7 +371,9 @@ pub(super) fn iterate<R: StatementReader>(
                     continue;
                 };
                 if lookup.is_none() {
-                    if let Some(sample) = &mut stats { sample.base.rows += 1; }
+                    if let Some(sample) = &mut stats {
+                        sample.base.rows += 1;
+                    }
                 }
                 if *position == 0 {
                     inputs.extend(values);
@@ -157,9 +383,16 @@ pub(super) fn iterate<R: StatementReader>(
                     inputs.extend(values);
                 }
             } else {
-                let Some(WorkRow { values: row, level, .. }) = work.pop_front()? else { return Ok(None) };
+                let Some(WorkRow { values: row, level, .. }) = take_work_row(&mut work, &mut frontier, &mut index, &mut expanding, memory, &check, stats.as_deref_mut())? else {
+                    if matches!(stage, Stage::Collect(_)) {
+                        if !close_level(&mut stage, depth)? {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    return Ok(None);
+                };
                 depth = level.checked_add(1).ok_or(Error::ProgramLimit)?;
-                if let Some(sample) = &mut stats { sample.work.rows += 1; }
                 current = row;
                 inputs.extend_from_slice(&current[..width]);
             }
@@ -195,11 +428,24 @@ pub(super) fn iterate<R: StatementReader>(
                 for field in &row {
                     crate::operator::groups::append_field_key(&mut key, field)?;
                 }
-                if seen.contains(&key) {
-                    continue;
+                match &mut stage {
+                    Stage::Stream => {
+                        if !dedup.insert(&key)? {
+                            continue;
+                        }
+                        if dedup.spilled() {
+                            // This row was checked against the whole set;
+                            // the rest of the level reaches it by partition.
+                            let (store, quota) = files(memory)?;
+                            stage = Stage::Collect(SpilledRows::open(&store, &quota, layout, dedup.spec())?);
+                        }
+                    }
+                    Stage::Collect(rows) => {
+                        rows.write(&row, Dedup::hash(&key))?;
+                        continue;
+                    }
+                    Stage::Replay { .. } => return Err(Error::InvalidProgram.into()),
                 }
-                retained.grow(key.len() + std::mem::size_of::<Vec<u8>>())?;
-                seen.insert(key.clone());
             }
             if traversal.is_none_or(|t| t.expandable(&row)) {
                 // Validate the probe once, before sorting. A conversion
@@ -220,6 +466,10 @@ pub(super) fn iterate<R: StatementReader>(
     })?;
     if let Some(sample) = &mut stats {
         sample.working_table = work.working_table();
+        sample.dedup = dedup.stats();
+        sample.dedup.spill.add(&candidate_io);
+        sample.dedup.spill.spilled |= candidate_io.spilled;
+        sample.index = index.as_ref().map(|index| index.stats());
     }
     Ok(())
 }
