@@ -525,6 +525,11 @@ impl SpilledRows {
         Ok(())
     }
 
+    /// True while no row has been written, as right after `open`.
+    pub fn is_empty(&self) -> bool {
+        self.meta.iter().all(|meta| meta.rows == 0)
+    }
+
     /// Finish every file and hand back the partitions with their metadata.
     pub fn into_partitions(
         mut self,

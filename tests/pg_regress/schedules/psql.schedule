@@ -7,3 +7,4 @@ test: spill_cte
 test: spill_not_materialized
 test: spill_recursive
 test: spill_recursive_dedup
+test: spill_recursive_search
