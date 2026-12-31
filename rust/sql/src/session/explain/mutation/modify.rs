@@ -19,7 +19,7 @@ use parser::query::PgExplainOptions;
 
 use super::super::{
     physical::{Action, ActionDetail, Leaf, Role, Runtime},
-    BufferReads, Plan,
+    relation_schema, BufferReads, Plan,
 };
 use super::*;
 use crate::select::PlanningMemory;
@@ -150,15 +150,6 @@ impl Modification {
     ) -> Result<Self> {
         let table = &pair.target.table;
         let alias = std::str::from_utf8(&pair.target.alias)?;
-        let schema = |table: &Relation| {
-            verbose.then(|| {
-                if table.is_temporary() {
-                    "pg_temp".to_owned()
-                } else {
-                    table.schema_name.to_string()
-                }
-            })
-        };
         let targets = if table.is_partitioned() {
             table
                 .leaves()
@@ -166,7 +157,7 @@ impl Modification {
                 .enumerate()
                 .map(|(i, leaf)| Leaf {
                     name: leaf.name.clone(),
-                    schema: schema(leaf),
+                    schema: relation_schema(leaf, verbose),
                     alias: format!("{alias}_{}", i + 1),
                 })
                 .collect()
@@ -194,7 +185,7 @@ impl Modification {
             operation: "Merge",
             relation: table.name.clone(),
             alias: (table.name != alias).then(|| alias.to_owned()),
-            schema: schema(table),
+            schema: relation_schema(table, verbose),
             targets,
             conflict: None,
             output: if verbose { output.to_vec() } else { Vec::new() },
@@ -250,13 +241,7 @@ impl Modification {
         let (table, relation, schema) = match &plan.target.table {
             ModifyTarget::Table(id) => {
                 let table = access.resolve(id)?;
-                let schema = verbose.then(|| {
-                    if table.is_temporary() {
-                        "pg_temp".to_owned()
-                    } else {
-                        table.schema_name.to_string()
-                    }
-                });
+                let schema = relation_schema(&table, verbose);
                 let name = table.name.clone();
                 (Some(table), name, schema)
             }
@@ -296,13 +281,7 @@ impl Modification {
                 let member = access.resolve(target.table.stored()?)?;
                 targets.push(Leaf {
                     name: member.name.clone(),
-                    schema: verbose.then(|| {
-                        if member.is_temporary() {
-                            "pg_temp".into()
-                        } else {
-                            member.schema_name.to_string()
-                        }
-                    }),
+                    schema: relation_schema(&member, verbose),
                     alias: format!("{alias}_{}", i + 1),
                 });
             }
@@ -464,13 +443,7 @@ impl Modification {
                     }
                     targets.push(Leaf {
                         name: leaf.name.clone(),
-                        schema: verbose.then(|| {
-                            if leaf.is_temporary() {
-                                "pg_temp".into()
-                            } else {
-                                leaf.schema_name.to_string()
-                            }
-                        }),
+                        schema: relation_schema(leaf, verbose),
                         alias: alias.clone(),
                     });
                 }

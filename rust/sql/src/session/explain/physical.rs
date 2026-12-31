@@ -130,6 +130,24 @@ impl Aliases {
 }
 
 impl Operator {
+    fn write_scan(
+        table: &catalog::Relation,
+        alias: String,
+        verbose: bool,
+        path: TablePath,
+        index: Option<Index>,
+    ) -> Self {
+        Self::Scan {
+            path,
+            name: table.name.clone(),
+            alias,
+            schema: super::relation_schema(table, verbose),
+            index,
+            parallel: false,
+            disabled: false,
+        }
+    }
+
     fn replacement(names: &[String]) -> Self {
         use sql_types::postgres::identifier::quote;
         match names {
@@ -1106,6 +1124,22 @@ struct Step {
     fallbacks: u64,
 }
 
+impl Step {
+    fn new(op: Operator, children: Vec<Edge>, output: Vec<String>, runtime: Runtime) -> Self {
+        Self {
+            op,
+            children,
+            output,
+            runtime,
+            filter: Vec::new(),
+            estimate: None,
+            memory: Default::default(),
+            workers: Vec::new(),
+            fallbacks: 0,
+        }
+    }
+}
+
 pub(in crate::session) struct Plan {
     steps: Vec<Step>,
 }
@@ -1198,17 +1232,7 @@ impl Plan {
         runtime: Runtime,
     ) -> Id {
         let id = Id(self.steps.len());
-        self.steps.push(Step {
-            op,
-            children,
-            output,
-            estimate: None,
-            memory: Default::default(),
-            workers: Vec::new(),
-            runtime,
-            filter: Vec::new(),
-            fallbacks: 0,
-        });
+        self.steps.push(Step::new(op, children, output, runtime));
         id
     }
 
@@ -1892,17 +1916,8 @@ impl<'a> Description<'a> {
             source,
             filtered_by: None,
         });
-        self.steps.push(Step {
-            op,
-            children,
-            filter: Vec::new(),
-            output: Vec::new(),
-            estimate: None,
-            memory: Default::default(),
-            workers: Vec::new(),
-            runtime: Runtime::NotRequested,
-            fallbacks: 0,
-        });
+        self.steps
+            .push(Step::new(op, children, Vec::new(), Runtime::NotRequested));
         if let Some(child) = forward {
             self.forward_output(id, child);
         }
@@ -2719,13 +2734,7 @@ impl<'a> Description<'a> {
                 path: table_path,
                 name: scanned.name.clone(),
                 alias,
-                schema: verbose.then(|| {
-                    if scanned.is_temporary() {
-                        "pg_temp".to_owned()
-                    } else {
-                        scanned.schema_name.to_string()
-                    }
-                }),
+                schema: super::relation_schema(scanned, verbose),
                 disabled: index::disabled(access, index.as_ref()),
                 index,
                 parallel,

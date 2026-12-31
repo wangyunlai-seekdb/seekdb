@@ -87,7 +87,6 @@ pub(in crate::session::explain) fn conflict_filter(
         }),
     };
     let fields = slots(table, Some(alias));
-    let term = |expr: &physical_expr::PhysicalExpr| expressions::term(&access, expr, &fields, None, 0);
     // Whole rows and explicit ROW constructors both lower to a conjunction
     // of field tests. Only an expanded image has a whole-row name.
     if let (Some(image), [guard]) = (terms.image, terms.guard) {
@@ -106,27 +105,22 @@ pub(in crate::session::explain) fn conflict_filter(
             return Some(vec![format!("({row}.* {test})")]);
         }
     }
-    terms.guard.iter().map(|expr| term(expr)).collect()
+    expressions::predicates(&access, terms.guard, &fields, None)
 }
 
 impl Plan {
     pub(in crate::session) fn with_gate(mut self, test: Option<&str>, rows: Option<u64>) -> Self {
         if let Some(test) = test {
             let child = Id(self.steps.len() - 1);
-            self.steps.push(Step {
-                op: Operator::Gate(test.to_owned()),
-                children: vec![Edge {
+            self.step(
+                Operator::Gate(test.to_owned()),
+                vec![Edge {
                     child,
                     role: Role::Outer,
                 }],
-                output: self.steps[child.0].output.clone(),
-                filter: Vec::new(),
-                runtime: rows.map_or(Runtime::NotRequested, |n| Runtime::measured(n, 1, None)),
-                estimate: None,
-                memory: Default::default(),
-                workers: Vec::new(),
-                fallbacks: 0,
-            });
+                self.steps[child.0].output.clone(),
+                rows.map_or(Runtime::NotRequested, |n| Runtime::measured(n, 1, None)),
+            );
         }
         self
     }
@@ -233,33 +227,15 @@ impl Plan {
                     Some(s) if s.loops == 0 => Runtime::NeverExecuted,
                     Some(s) => Runtime::measured(s.rows, s.loops, None),
                 };
-                let op = Operator::Scan {
-                    path: TablePath::Sequential,
-                    name: table.name.clone(),
-                    alias: alias.to_owned(),
-                    schema: verbose.then(|| {
-                        if table.is_temporary() {
-                            "pg_temp".into()
-                        } else {
-                            table.schema_name.to_string()
-                        }
-                    }),
-                    index: Some(index),
-                    parallel: false,
-                    disabled: false,
-                };
+                let op = Operator::write_scan(
+                    &table,
+                    alias.to_owned(),
+                    verbose,
+                    TablePath::Sequential,
+                    Some(index),
+                );
                 Ok(Self {
-                    steps: vec![Step {
-                        op,
-                        runtime,
-                        output: vec![],
-                        filter: vec![],
-                        children: vec![],
-                        estimate: None,
-                        memory: Default::default(),
-                        workers: Vec::new(),
-                        fallbacks: 0,
-                    }],
+                    steps: vec![Step::new(op, Vec::new(), Vec::new(), runtime)],
                 })
             }
         }
@@ -273,32 +249,18 @@ impl Plan {
         filter: Vec<String>,
         runtime: Runtime,
     ) -> Self {
-        let op = Operator::Scan {
-            path: TablePath::Sequential,
-            name: table.name.clone(),
-            alias: alias.to_owned(),
-            schema: verbose.then(|| {
-                if table.is_temporary() {
-                    "pg_temp".into()
-                } else {
-                    table.schema_name.to_string()
-                }
-            }),
-            index: None,
-            parallel: false,
-            disabled: false,
-        };
+        let op = Operator::write_scan(
+            table,
+            alias.to_owned(),
+            verbose,
+            TablePath::Sequential,
+            None,
+        );
+        let output = if verbose { output } else { Vec::new() };
         Self {
             steps: vec![Step {
-                op,
-                output: if verbose { output } else { Vec::new() },
-                children: Vec::new(),
                 filter,
-                runtime,
-                estimate: None,
-                memory: Default::default(),
-                workers: Vec::new(),
-                fallbacks: 0,
+                ..Step::new(op, Vec::new(), output, runtime)
             }],
         }
     }
@@ -398,11 +360,7 @@ impl Plan {
                 })))
             })
             .collect::<error::Result<Slots>>()?;
-        let filter = rows
-            .condition
-            .iter()
-            .map(|term| expressions::term(&access, term, &names, None, 0))
-            .collect::<Option<Vec<_>>>()
+        let filter = expressions::predicates(&access, &rows.condition, &names, None)
             .ok_or_else(sql_error::unsupported)?;
         let mut output = Vec::new();
         if verbose {
@@ -434,19 +392,13 @@ impl Plan {
         };
         let mut steps = Vec::new();
         let child = source.finish().append(&mut steps);
+        let children = vec![Edge {
+            child,
+            role: Role::Outer,
+        }];
         steps.push(Step {
-            op: Operator::Subquery(alias.clone()),
             filter,
-            output,
-            runtime,
-            children: vec![Edge {
-                child,
-                role: Role::Outer,
-            }],
-            estimate: None,
-            memory: Default::default(),
-            workers: Vec::new(),
-            fallbacks: 0,
+            ..Step::new(Operator::Subquery(alias.clone()), children, output, runtime)
         });
         Ok(Self { steps })
     }
@@ -492,21 +444,12 @@ impl Plan {
             }
         }
         if steps.len() != 1 {
-            steps.push(Step {
-                op: if steps.is_empty() {
-                    Operator::EmptyScan(alias.to_owned())
-                } else {
-                    Operator::Append { parallel: false }
-                },
-                output: Vec::new(),
-                filter: Vec::new(),
-                children,
-                runtime: Runtime::NotRequested,
-                estimate: None,
-                memory: Default::default(),
-                workers: Vec::new(),
-                fallbacks: 0,
-            });
+            let op = if steps.is_empty() {
+                Operator::EmptyScan(alias.to_owned())
+            } else {
+                Operator::Append { parallel: false }
+            };
+            steps.push(Step::new(op, children, Vec::new(), Runtime::NotRequested));
         }
         Some(Self { steps })
     }
@@ -555,11 +498,7 @@ impl Plan {
         };
         let filter = match &index {
             Some(index) => index.residual(access, &rows.condition, &names, None)?,
-            None => rows
-                .condition
-                .iter()
-                .map(|test| expressions::term(access, test, &names, None, 0))
-                .collect::<Option<_>>()?,
+            None => expressions::predicates(access, &rows.condition, &names, None)?,
         };
         let mut output = Vec::new();
         if verbose {
@@ -580,31 +519,16 @@ impl Plan {
             let range = if qualify { quote(alias.to_owned()) } else { String::new() };
             output.extend(row_identity(leaf, &range).ok()?);
         }
-        let op = Operator::Scan {
-            path: TablePath::serial(&rows.selection),
-            name: leaf.name.clone(),
-            alias: alias.to_owned(),
-            schema: verbose.then(|| {
-                if leaf.is_temporary() {
-                    "pg_temp".into()
-                } else {
-                    leaf.schema_name.to_string()
-                }
-            }),
-            disabled: false,
+        let op = Operator::write_scan(
+            leaf,
+            alias.to_owned(),
+            verbose,
+            TablePath::serial(&rows.selection),
             index,
-            parallel: false,
-        };
+        );
         Some(Step {
-            op,
-            output,
             filter,
-            children: Vec::new(),
-            runtime: Runtime::NotRequested,
-            estimate: None,
-            memory: Default::default(),
-            workers: Vec::new(),
-            fallbacks: 0,
+            ..Step::new(op, Vec::new(), output, Runtime::NotRequested)
         })
     }
 

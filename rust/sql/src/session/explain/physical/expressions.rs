@@ -640,6 +640,17 @@ pub(super) fn term(
         return None;
     }
     let child = |e: &PhysicalExpr| term(access, e, slots, outer, depth + 1);
+    let children = |inputs: &[Arc<PhysicalExpr>]| {
+        inputs
+            .iter()
+            .map(|input| child(input))
+            .collect::<Option<Vec<_>>>()
+    };
+    let scalar_call = |name: &str, arguments: &[Arc<PhysicalExpr>]| {
+        let args = children(arguments)?;
+        (args.iter().map(String::len).sum::<usize>() <= 8192)
+            .then(|| format!("{name}({})", args.join(", ")))
+    };
     let subscript_base = |array: &PhysicalExpr| {
         let value = child(array)?;
         // A named composite array exposes the subscript as the
@@ -816,10 +827,7 @@ pub(super) fn term(
             Some(label.text()?.to_owned())
         }
         Expr::Array { inputs, .. } => {
-            let elements = inputs
-                .iter()
-                .map(|e| child(e))
-                .collect::<Option<Vec<_>>>()?;
+            let elements = children(inputs)?;
             Some(format!("ARRAY[{}]", elements.join(", ")))
         }
         Expr::ArrayComparison {
@@ -955,10 +963,7 @@ pub(super) fn term(
                 .iter()
                 .any(|v| !matches!(v.kind(), Expr::Constant(_)))
             {
-                let fields = inputs
-                    .iter()
-                    .map(|v| child(v))
-                    .collect::<Option<Vec<_>>>()?;
+                let fields = children(inputs)?;
                 let row = format!("ROW({})", fields.join(", "));
                 let oid = expr.result_type().oid();
                 return if oid == sql_types::Oid::RECORD {
@@ -1069,10 +1074,7 @@ pub(super) fn term(
             } else {
                 " OR "
             };
-            let terms = inputs
-                .iter()
-                .map(|e| child(e))
-                .collect::<Option<Vec<_>>>()?;
+            let terms = children(inputs)?;
             (!terms.is_empty() && terms.iter().map(String::len).sum::<usize>() <= 8192)
                 .then(|| format!("({})", terms.join(separator)))
         }
@@ -1171,12 +1173,7 @@ pub(super) fn term(
             ..
         } => {
             let name = access.resolver().ok()?.function_label(*oid).ok()?;
-            let args = arguments
-                .iter()
-                .map(|v| child(v))
-                .collect::<Option<Vec<_>>>()?;
-            (args.iter().map(String::len).sum::<usize>() <= 8192)
-                .then(|| format!("{name}({})", args.join(", ")))
+            scalar_call(&name, arguments)
         }
         Expr::SessionCall {
             function,
@@ -1213,10 +1210,7 @@ pub(super) fn term(
                 AvailableExtensions => "pg_available_extensions",
                 _ => return None,
             };
-            let args = arguments
-                .iter()
-                .map(|v| child(v))
-                .collect::<Option<Vec<_>>>()?;
+            let args = children(arguments)?;
             Some(format!("{name}({})", args.join(", ")))
         }
         Expr::In {
@@ -1226,30 +1220,17 @@ pub(super) fn term(
             ..
         } => {
             let op = if *all { "NOT IN" } else { "IN" };
-            let members = members
-                .iter()
-                .map(|e| child(e))
-                .collect::<Option<Vec<_>>>()?;
+            let members = children(members)?;
             Some(format!("({} {op} ({}))", child(input)?, members.join(", ")))
         }
         Expr::MinMax {
             inputs, greatest, ..
         } => {
             let function = if *greatest { "GREATEST" } else { "LEAST" };
-            let args = inputs
-                .iter()
-                .map(|e| child(e))
-                .collect::<Option<Vec<_>>>()?;
+            let args = children(inputs)?;
             Some(format!("{function}({})", args.join(", ")))
         }
-        Expr::FirstNonNull { inputs, .. } => {
-            let args = inputs
-                .iter()
-                .map(|v| child(v))
-                .collect::<Option<Vec<_>>>()?;
-            (args.iter().map(String::len).sum::<usize>() <= 8192)
-                .then(|| format!("COALESCE({})", args.join(", ")))
-        }
+        Expr::FirstNonNull { inputs, .. } => scalar_call("COALESCE", inputs),
         Expr::Truth(input) => child(input),
         Expr::IsNull(input) => Some(format!("({} IS NULL)", child(input)?)),
         Expr::IsNotNull(input) => {
@@ -1276,8 +1257,8 @@ pub(super) fn term(
                 {
                     return binary(l, op.symbol(), r);
                 }
-                let left = a.iter().map(|e| child(e)).collect::<Option<Vec<_>>>()?;
-                let right = b.iter().map(|e| child(e)).collect::<Option<Vec<_>>>()?;
+                let left = children(a)?;
+                let right = children(b)?;
                 if left.iter().chain(&right).map(String::len).sum::<usize>() > 8192 {
                     return None;
                 }
@@ -1344,12 +1325,7 @@ pub(super) fn term(
             ) {
                 return Some(signature.name().to_ascii_uppercase());
             }
-            let args = arguments
-                .iter()
-                .map(|v| child(v))
-                .collect::<Option<Vec<_>>>()?;
-            (args.iter().map(String::len).sum::<usize>() <= 8192)
-                .then(|| format!("{}({})", signature.name(), args.join(", ")))
+            scalar_call(signature.name(), arguments)
         }
         _ => None,
     }

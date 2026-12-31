@@ -34,6 +34,32 @@ use crate::system_view;
 pub(crate) use physical::ViewFilters;
 pub(super) use physical::{Origins, Plan};
 
+fn conjunction(terms: &[String]) -> String {
+    if terms.len() == 1 {
+        terms[0].clone()
+    } else {
+        format!("({})", terms.join(" AND "))
+    }
+}
+
+fn optional_conjunction(mut terms: Vec<String>) -> Option<String> {
+    if terms.len() <= 1 {
+        terms.pop()
+    } else {
+        Some(conjunction(&terms))
+    }
+}
+
+fn relation_schema(table: &catalog::Relation, verbose: bool) -> Option<String> {
+    verbose.then(|| {
+        if table.is_temporary() {
+            "pg_temp".to_owned()
+        } else {
+            table.schema_name.to_string()
+        }
+    })
+}
+
 pub(super) fn metrics(options: parser::query::PgExplainOptions) -> executor::PlanMetrics {
     let workers = options.verbose && options.output == PgExplainOutput::Json;
     executor::PlanMetrics::with_timing(options.timing)

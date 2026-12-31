@@ -203,21 +203,7 @@ impl Plan {
             let slots = write::slots(&side.table, verbose.then_some(&alias));
             let filters = expressions::predicates(&context, &side.filters, &slots, None)
                 .ok_or_else(sql_error::unsupported)?;
-            let op = Operator::Scan {
-                path: TablePath::Sequential,
-                name: leaf.name.clone(),
-                alias,
-                index: None,
-                parallel: false,
-                disabled: false,
-                schema: verbose.then(|| {
-                    if leaf.is_temporary() {
-                        "pg_temp".into()
-                    } else {
-                        leaf.schema_name.to_string()
-                    }
-                }),
-            };
+            let op = Operator::write_scan(leaf, alias, verbose, TablePath::Sequential, None);
             let sample = stats.and_then(|s| s.leaves[index].get(i));
             let runtime = measured(sample.map(|s| s.0), sample.map(|s| s.1).filter(|n| *n > 0))
                 .with_time(times.and_then(|t| t.leaves[index].get(i).copied()));

@@ -80,14 +80,6 @@ fn fields(table: &Relation, range: &str) -> Result<BTreeMap<u64, String>> {
         .collect()
 }
 
-fn and(terms: &[String]) -> String {
-    if terms.len() == 1 {
-        terms[0].clone()
-    } else {
-        format!("({})", terms.join(" AND "))
-    }
-}
-
 fn render(
     resolver: Resolver<'_, '_>,
     names: &BTreeMap<u64, String>,
@@ -194,7 +186,7 @@ fn conflict(
     let alias = plan.target.terms.as_ref().and_then(|t|t.alias.as_deref()).unwrap_or(&table.name);
     let filter = super::physical::conflict_filter(access,table,alias,&terms,&params,values)
         .ok_or_else(sql_error::unsupported)?;
-    info(Some(and(&filter)))
+    info(Some(super::conjunction(&filter)))
 }
 
 fn merge_read(access: &Access<'_>, query: crate::QuerySource<'_>, types: Parameters<'_>, options: parser::query::PgExplainOptions, display: &[values::ScalarValue]) -> Result<Option<Modification>> {

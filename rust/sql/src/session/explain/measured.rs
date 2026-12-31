@@ -311,11 +311,7 @@ impl WriteSourcePlan {
             .iter()
             .map(|test| physical::assignment(access, test, &[]).ok_or_else(sql_error::unsupported))
             .collect::<error::Result<Vec<_>>>()?;
-        let gate = match predicates.as_slice() {
-            [] => None,
-            [single] => Some(single.clone()),
-            _ => Some(format!("({})", predicates.join(" AND "))),
-        };
+        let gate = super::optional_conjunction(predicates);
         Ok(Self::input(origins.into(), options, gate, action_filter))
     }
 
@@ -338,6 +334,20 @@ impl WriteSourcePlan {
         }
     }
 
+    fn describe_input<'a>(
+        &'a self,
+        access: &Access<'_>,
+        source: &'a ReadPlan,
+        values: &[ScalarValue],
+    ) -> error::Result<physical::Description<'a>> {
+        let mut description = self
+            .origins
+            .bound(access, source, self.options.verbose, values)
+            .ok_or_else(sql_error::unsupported)?;
+        description.track_memory(source, self.options.memory);
+        Ok(description)
+    }
+
     pub(in crate::session) fn describe(
         &self,
         access: &Access<'_>,
@@ -348,11 +358,7 @@ impl WriteSourcePlan {
             self.custom.set(!values.is_empty());
             return Ok(None);
         }
-        let mut description = self
-            .origins
-            .bound(access, source, self.options.verbose, values)
-            .ok_or_else(sql_error::unsupported)?;
-        description.track_memory(source, self.options.memory);
+        let description = self.describe_input(access, source, values)?;
         Ok(Some(
             description.finish().with_gate(self.gate.as_deref(), None),
         ))
@@ -377,11 +383,7 @@ impl WriteSourcePlan {
         values: &[values::ScalarValue],
     ) -> error::Result<()> {
         let values = if self.custom.get() { values } else { &[] };
-        let mut description = self
-            .origins
-            .bound(access, source, self.options.verbose, values)
-            .ok_or_else(sql_error::unsupported)?;
-        description.track_memory(source, self.options.memory);
+        let mut description = self.describe_input(access, source, values)?;
         description.attach(&PlanMetrics::default());
         *self.measured.borrow_mut() = Some(
             description
@@ -400,11 +402,7 @@ impl WriteSourcePlan {
         execute: impl FnOnce(executor::ExecContext<'_>) -> error::Result<T>,
     ) -> error::Result<T> {
         let values = if self.custom.get() { values } else { &[] };
-        let mut description = self
-            .origins
-            .bound(access, source, self.options.verbose, values)
-            .ok_or_else(sql_error::unsupported)?;
-        description.track_memory(source, self.options.memory);
+        let mut description = self.describe_input(access, source, values)?;
         // A command chain may reopen this input once per producer row.
         // The counters belong to the source across all of those openings.
         let metrics = self.metrics.get_or_init(|| super::metrics(self.options));

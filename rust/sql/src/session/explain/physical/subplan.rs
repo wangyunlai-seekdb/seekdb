@@ -571,11 +571,7 @@ impl<'a> Description<'a> {
                             })
                         })
                         .collect::<Option<Vec<_>>>()?;
-                    match keys.as_slice() {
-                        [] => return None,
-                        [one] => one.clone(),
-                        _ => format!("({})", keys.join(" AND ")),
-                    }
+                    super::super::optional_conjunction(keys)?
                 } else {
                     expressions::term(access, comparison, &left.slots, outer, 0)?
                 };

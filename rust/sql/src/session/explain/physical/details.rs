@@ -14,6 +14,7 @@
 
 //! Fields common to TEXT and JSON. Borrow the selected operator and emit
 //! its properties in display order without allocating a second plan tree.
+use super::super::conjunction;
 use super::{Action, ActionDetail, Algorithm, Grouping, Operator, SortRun, Step};
 use sql_types::postgres::identifier::quote;
 
@@ -34,14 +35,6 @@ pub(super) enum Detail<'a> {
     Sets(&'a [Grouping]),
     Targets(&'a Action),
     Tuples([u64; 4]),
-}
-
-fn conjunction(terms: &[String]) -> String {
-    if terms.len() == 1 {
-        terms[0].clone()
-    } else {
-        format!("({})", terms.join(" AND "))
-    }
 }
 
 impl Step {

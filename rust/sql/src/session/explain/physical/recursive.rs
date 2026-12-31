@@ -436,17 +436,8 @@ impl Iterations {
         } else {
             Runtime::NotRequested
         };
-        steps.push(Step {
-            op,
-            children,
-            estimate: None,
-            memory: Default::default(),
-            workers: Vec::new(),
-            runtime,
-            filter: vec![],
-            output: if verbose { columns } else { vec![] },
-            fallbacks: 0,
-        });
+        let output = if verbose { columns } else { Vec::new() };
+        steps.push(Step::new(op, children, output, runtime));
         Some(Plan { steps })
     }
 }

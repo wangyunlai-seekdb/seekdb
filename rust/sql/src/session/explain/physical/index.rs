@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Index access bounds are independent of the row filter that rechecks them.
+use super::super::optional_conjunction;
 use super::{expressions, Access, Relation, Slots};
 use physical_expr::{PhysicalExpr, PhysicalExprKind as Expr};
 use physical_plan::{HeapFetch, IndexSearch};
@@ -380,11 +381,7 @@ impl Index {
                     .enumerate()
                     .map(|(i, s)| Some(format!("({} = {})", key_name(i)?, member(i, s)?)))
                     .collect::<Option<Vec<_>>>()?;
-                match terms.as_slice() {
-                    [] => return None,
-                    [term] => Some(term.clone()),
-                    _ => Some(format!("({})", terms.join(" AND "))),
-                }
+                Some(optional_conjunction(terms)?)
             }
             IndexSearch::OuterCoalesce(slots) => {
                 let args = slots.iter().map(parameter).collect::<Option<Vec<_>>>()?;
@@ -440,11 +437,7 @@ impl Index {
                         member(position, slot)?
                     ));
                 }
-                index.condition = match terms.len() {
-                    0 => None,
-                    1 => terms.pop(),
-                    _ => Some(format!("({})", terms.join(" AND "))),
-                };
+                index.condition = optional_conjunction(terms);
                 return Some(index);
             }
         };
@@ -549,11 +542,7 @@ impl Index {
             }
             _ => return None,
         }
-        index.condition = match terms.len() {
-            0 => None,
-            1 => terms.pop(),
-            _ => Some(format!("({})", terms.join(" AND "))),
-        };
+        index.condition = optional_conjunction(terms);
         if selected.partial && index.bitmap {
             if let Some(slot) = index.condition_slot {
                 let extra = expressions::term(access, tests.get(slot)?, labels, outer, 0)?;
