@@ -107,15 +107,20 @@ fn work_row(mut values: Vec<ScalarValue>) -> Result<WorkRow, Error> {
 
 /// The next work row of the level in progress. A level boundary orders
 /// the level by probe key while the index is in memory, or groups it into
-/// probe partitions once the index spilled. `None` once the level's rows
-/// are exhausted: the rows behind them belong to the next level, or the
-/// queue is empty.
+/// probe partitions once the index spilled. `None` once the queue is
+/// empty, or at a level boundary whose finished level still has candidates
+/// waiting in `stage`'s collect: they are replayed first, so a row is
+/// never expanded before every row of its level is known. That matters
+/// when the set spilled in the middle of a level: the rows it emitted
+/// directly are queued already, the rest are in the collect, and only the
+/// replay of that collect sees the whole level.
 #[allow(clippy::too_many_arguments)]
 fn take_work_row<E>(
     work: &mut WorkQueue,
     frontier: &mut Frontier,
     index: &mut Option<Lookup>,
     expanding: &mut Option<i64>,
+    stage: &Stage,
     memory: &MemoryBudget,
     check: &dyn Fn() -> Result<(), E>,
     mut stats: Option<&mut crate::operator::RecursiveStats>,
@@ -171,6 +176,9 @@ where
             }
             return Ok(Some(row));
         }
+        if collecting(stage) {
+            return Ok(None);
+        }
         *expanding = Some(level);
         if !index.as_ref().is_some_and(Lookup::spilled) {
             // At a level boundary no successors of this level have been
@@ -196,17 +204,20 @@ where
     }
 }
 
+/// The level in progress left candidates in the collect: they are to be
+/// replayed before the next level is entered. `take_work_row` stops at a
+/// level boundary on this, and the caller replays on it; both must agree.
+fn collecting(stage: &Stage) -> bool {
+    matches!(stage, Stage::Collect(rows) if !rows.is_empty())
+}
+
 /// The level's candidates are complete: check them against the
-/// deduplication set partition by partition. False when the level left no
-/// candidate: the recursion is over.
-fn close_level(stage: &mut Stage, level: i64) -> Result<bool, Error> {
+/// deduplication set partition by partition, then collect the next level's.
+fn close_level(stage: &mut Stage, level: i64) -> Result<(), Error> {
     if let Stage::Collect(rows) = std::mem::replace(stage, Stage::Stream) {
-        let partitions = partitions(rows.into_partitions()?);
-        let candidates = !partitions.is_empty();
-        *stage = Stage::Replay { level, partitions };
-        return Ok(candidates);
+        *stage = Stage::Replay { level, partitions: partitions(rows.into_partitions()?) };
     }
-    Ok(true)
+    Ok(())
 }
 
 pub(super) fn iterate<R: StatementReader>(
@@ -312,9 +323,11 @@ pub(super) fn iterate<R: StatementReader>(
                 }
                 seeding = false;
                 // Rows of the anchor that the deduplication set collected
-                // are level 0 like the ones it emitted.
-                if matches!(stage, Stage::Collect(_)) && !close_level(&mut stage, 0)? {
-                    return Ok(None);
+                // are level 0 like the ones it emitted. A collect that
+                // took nothing (the set spilled on the anchor's last row)
+                // has no level to replay.
+                if collecting(&stage) {
+                    close_level(&mut stage, 0)?;
                 }
                 continue;
             };
@@ -333,11 +346,9 @@ pub(super) fn iterate<R: StatementReader>(
                             index = Some(Lookup::build(scan, R::layout(table), key, check, memory, stats.as_deref_mut().map(|sample| &mut sample.base))?);
                         }
                     }
-                    let Some(row) = take_work_row(&mut work, &mut frontier, &mut index, &mut expanding, memory, &check, stats.as_deref_mut())? else {
-                        if matches!(stage, Stage::Collect(_)) {
-                            if !close_level(&mut stage, depth)? {
-                                return Ok(None);
-                            }
+                    let Some(row) = take_work_row(&mut work, &mut frontier, &mut index, &mut expanding, &stage, memory, &check, stats.as_deref_mut())? else {
+                        if collecting(&stage) {
+                            close_level(&mut stage, depth)?;
                             continue;
                         }
                         return Ok(None);
@@ -383,11 +394,9 @@ pub(super) fn iterate<R: StatementReader>(
                     inputs.extend(values);
                 }
             } else {
-                let Some(WorkRow { values: row, level, .. }) = take_work_row(&mut work, &mut frontier, &mut index, &mut expanding, memory, &check, stats.as_deref_mut())? else {
-                    if matches!(stage, Stage::Collect(_)) {
-                        if !close_level(&mut stage, depth)? {
-                            return Ok(None);
-                        }
+                let Some(WorkRow { values: row, level, .. }) = take_work_row(&mut work, &mut frontier, &mut index, &mut expanding, &stage, memory, &check, stats.as_deref_mut())? else {
+                    if collecting(&stage) {
+                        close_level(&mut stage, depth)?;
                         continue;
                     }
                     return Ok(None);
