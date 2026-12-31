@@ -151,12 +151,8 @@ impl<'a, T, I> Product<'a, T, I> {
                     if start {
                         scan = Some(saved.scan(reader, ScanBounds::Full, None)?);
                     }
-                    let row = scan.as_mut().ok_or(Error::InvalidProgram)?.advance()?;
-                    row.map(|row| {
-                        row.into_row_values(layout)
-                            .map_err(|error| R::Error::from(Error::from(error)))
-                    })
-                    .transpose()
+                    let cursor = scan.as_mut().ok_or(Error::InvalidProgram)?;
+                    next_scan_row(cursor, layout, None)
                 };
                 // Only the unfiltered product replays exactly one output per saved
                 // row, without rescanning or crossing the next outer tuple.

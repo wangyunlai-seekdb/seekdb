@@ -191,7 +191,7 @@ pub(super) fn window_aggregates<E: From<Error> + From<MemoryLimit>>(
     let bound_peers = SortKey::bind_all(peers, layout)?;
     let mut partition = None::<Vec<ScalarValue>>;
     let mut partition_memory = budget.reserve();
-    let mut group = Group::new(&[], &[], expressions)?;
+    let mut group = Group::new(Vec::new(), expressions);
     let mut totals = Vec::new();
     let mut result_memory = budget.reserve();
     let mut state_memory = budget.reserve();
@@ -242,7 +242,7 @@ pub(super) fn window_aggregates<E: From<Error> + From<MemoryLimit>>(
                         let values = group_keys(row, keys)?;
                         partition_memory.resize(row_bytes(&values))?;
                         partition = Some(values);
-                        group = Group::new(&[], &[], expressions)?;
+                        group = Group::new(Vec::new(), expressions);
                         state_memory.resize(group.bytes())?;
                     }
                     let values = group_keys(row, peers)?;
@@ -443,12 +443,11 @@ struct Group {
 }
 
 impl Group {
-    fn new(row: &[ScalarValue], keys: &[SortKey], expressions: &[AggregateExpr]) -> Result<Self, Error> {
-        let key = group_keys(row, keys)?;
-        Ok(Self {
+    fn new(key: Vec<ScalarValue>, expressions: &[AggregateExpr]) -> Self {
+        Self {
             key,
             states: std::iter::repeat_with(State::default).take(expressions.len()).collect(),
-        })
+        }
     }
 
     fn bytes(&self) -> usize {
@@ -731,7 +730,7 @@ impl Group {
             if let AggregateExpr::Ordered {call, start, keys, distinct, presorted, layout: tuple, ..} = expr {
                 if let State::Ordered(buffer) = state {
                     let calls = std::slice::from_ref(call.as_ref());
-                    let mut group = Group::new(&[], &[], calls)?;
+                    let mut group = Group::new(Vec::new(), calls);
                     buffer.visit(*start, keys, *distinct, *presorted, layout, memory, check, |values, memory| {
                         group.accumulate(values, calls, tuple, eval, memory)
                     })?;
@@ -1035,8 +1034,7 @@ fn distinct_tuples<E: From<Error> + From<MemoryLimit>>(
         let mut out = Vec::new();
         for key in pending.as_mut().ok_or(Error::InvalidProgram)?.take(max.get()) {
             check()?;
-            let group = Group { key, states: std::iter::repeat_with(State::default).take(exprs.len()).collect() };
-            out.push(group.emit(keys, exprs)?);
+            out.push(Group::new(key, exprs).emit(keys, exprs)?);
         }
         Ok((!out.is_empty()).then_some(out))
     })
@@ -1084,11 +1082,7 @@ fn distinct_sets<E: From<Error> + From<MemoryLimit>>(
             if sets[set].key_count == 0 {
                 // An empty grouping set has exactly one group, even on
                 // empty input. No keys from another set can be forwarded.
-                let group = Group {
-                    key: Vec::new(),
-                    states: std::iter::repeat_with(State::default).take(exprs.len()).collect(),
-                };
-                out.push(group.emit(&[], exprs)?);
+                out.push(Group::new(Vec::new(), exprs).emit(&[], exprs)?);
                 set += 1;
                 continue;
             }
@@ -1101,11 +1095,7 @@ fn distinct_sets<E: From<Error> + From<MemoryLimit>>(
             }
             while out.len() < max.get() {
                 let Some((_, value)) = pending.pop() else { break };
-                let group = Group {
-                    key: vec![value],
-                    states: std::iter::repeat_with(State::default).take(exprs.len()).collect(),
-                };
-                out.push(group.emit(&[key], exprs)?);
+                out.push(Group::new(vec![value], exprs).emit(&[key], exprs)?);
             }
             if pending.is_empty() { set += 1; }
         }
@@ -1166,7 +1156,7 @@ pub(super) fn grouping_sets<E: From<Error> + From<MemoryLimit>>(
             // Only the empty grouping set produces a group on empty input.
             if !rows.is_empty() || keys.is_empty() {
                 let first = rows.get(cursor).map(SortRow::values).transpose()?.unwrap_or_default();
-                let mut group = Group::new(first, keys, exprs)?;
+                let mut group = Group::new(group_keys(first, keys)?, exprs);
                 memory.resize(group.bytes())?;
                 while let Some(row) = rows.get(cursor) {
                     if cursor.is_multiple_of(1024) { check()?; }
@@ -1214,7 +1204,7 @@ pub(super) fn hash_aggregate<E: From<Error> + From<MemoryLimit>>(
             }
             for set in sets {
                 if set.key_count == 0 {
-                    let group = Group::new(&[], &[], exprs)?;
+                    let group = Group::new(Vec::new(), exprs);
                     payload.grow(group.bytes())?;
                     totals.push(group);
                 } else {
@@ -1227,7 +1217,7 @@ pub(super) fn hash_aggregate<E: From<Error> + From<MemoryLimit>>(
                     check()?;
                     for (keys, groups) in &mut tables {
                         let group = groups.get_or_insert::<E>(&row, layout, keys, || {
-                            let group = Group::new(&row, keys, exprs)?;
+                            let group = Group::new(group_keys(&row, keys)?, exprs);
                             let bytes = group.bytes();
                             Ok((group, bytes))
                         })?;
@@ -1282,10 +1272,7 @@ pub(super) fn aggregate<E: From<Error> + From<MemoryLimit>>(
                 }
                 end = true;
                 if group.is_none() && keys.is_empty() {
-                    group = Some(Group {
-                        key: Vec::new(),
-                        states: std::iter::repeat_with(State::default).take(exprs.len()).collect(),
-                    });
+                    group = Some(Group::new(Vec::new(), exprs));
                 }
                 if let Some(last) = group.take() {
                     out.push(last.finish(&mut memory, params, eval, keys, exprs, layout, check)?);
@@ -1299,7 +1286,7 @@ pub(super) fn aggregate<E: From<Error> + From<MemoryLimit>>(
                 .transpose()?
                 .unwrap_or(false)
             {
-                let new = Group::new(&row, keys, exprs)?;
+                let new = Group::new(group_keys(&row, keys)?, exprs);
                 if let Some(old) = group.take() {
                     out.push(old.finish(&mut memory, params, eval, keys, exprs, layout, check)?);
                 }

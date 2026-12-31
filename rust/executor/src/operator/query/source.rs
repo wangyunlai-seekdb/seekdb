@@ -111,25 +111,15 @@ impl<E> Source<E> {
         loop {
             if self.rows.is_none() {
                 self.rows = Some(match access {
-                    ScanAccess::Table(PrimaryScan::Point(args)) => {
+                    ScanAccess::Table(path @ (PrimaryScan::Point(_) | PrimaryScan::Serial(_))) => {
                         let mut values = Vec::new();
-                        let Some(bounds) =
-                            crate::operator::access::point(args, ctx.inputs.parameters, &mut values)?
-                        else {
+                        let Some(bounds) = ctx.inputs.primary_bounds(path, &mut values)? else {
                             return Ok(None);
                         };
                         ScanRows::Visible(reader.resume_scan(ctx.memory, table, slots, bounds)?)
                     }
                     ScanAccess::BitmapProbes { .. } | ScanAccess::BitmapOr(_) => {
                         return Err(R::invalid_row());
-                    }
-                    ScanAccess::Table(PrimaryScan::Serial(selection)) => {
-                        let Some(bounds) =
-                            crate::operator::access::resolve(*selection, ctx.inputs.parameters)?
-                        else {
-                            return Ok(None);
-                        };
-                        ScanRows::Visible(reader.resume_scan(ctx.memory, table, slots, bounds)?)
                     }
                     ScanAccess::Table(PrimaryScan::ParallelRanges(ranges)) => {
                         let Some(range) = ranges.get(self.range) else {
@@ -146,10 +136,7 @@ impl<E> Source<E> {
                         )?)
                     }
                     ScanAccess::Secondary { index, key } => {
-                        let base = match slots {
-                            Some(slots) => reader.prepare_selected(table, slots)?,
-                            None => reader.prepare(table)?,
-                        };
+                        let base = ctx.inputs.prepare_scan(reader, table)?;
                         let probe = reader.prepare_index(&base, index)?;
                         let bound;
                         let key = if let IndexSearch::ParameterPrefix { parameter, bitmap, .. } = key {

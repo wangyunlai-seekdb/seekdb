@@ -415,11 +415,7 @@ impl Cache {
                                 let mut remaining = rows.iter();
                                 for row in remaining.by_ref() {
                                     control.check()?;
-                                    let truth =
-                                        compare_probe_row(comparison, row, params, context)?
-                                            .truth()
-                                            .map_err(Error::from)?;
-                                    match truth {
+                                    match compare_probe_row(comparison, parent, row, params, context)? {
                                         values::Truth::Unknown => {
                                             answer = ScalarValue::NULL
                                         }

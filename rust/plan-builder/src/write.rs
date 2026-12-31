@@ -146,10 +146,7 @@ impl WriteColumn {
     ) -> Result<Arc<PhysicalExpr>, PlanBuildError> {
         // The binder already coerced the value to numeric. An unconstrained
         // numeric has no fixed scale, even though its physical slot has limits.
-        if Some(&self.sql_type).is_some_and(|ty| {
-            let ty = ty.base_type();
-            ty.builtin() == Some(sql_types::postgres::Oid::NUMERIC) && ty.typmod() == -1
-        }) {
+        if self.sql_type.base_type().is_dynamic_numeric() {
             builder.expression(value)
         } else {
             builder.assignment(value, target)

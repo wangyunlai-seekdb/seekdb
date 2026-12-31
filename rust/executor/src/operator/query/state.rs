@@ -918,21 +918,7 @@ impl<
                                     sample.rows += 1;
                                 }
                                 for predicate in predicates {
-                                    let value = predicate.evaluate_with_borrowed_input(
-                                        |slot, ty| {
-                                            let value = if slot.0 < left.len() {
-                                                &left[slot.0]
-                                            } else {
-                                                right
-                                                    .get(slot.0 - left.len())
-                                                    .ok_or(Error::MissingInput)?
-                                            };
-                                            Ok(value.view(ty)?)
-                                        },
-                                        params,
-                                        eval,
-                                    )?;
-                                    if value.truth().map_err(Error::from)?
+                                    if compare_probe_row(predicate, &left, &right, params, eval)?
                                         != values::Truth::True
                                     {
                                         continue 'probe;

@@ -74,6 +74,15 @@ impl<'a> Inputs<'a> {
         })))
     }
 
+    fn prepare_scan<R: crate::operator::ScanReader>(
+        self, reader: &R, table: &R::Table,
+    ) -> Result<R::Storage, R::Error> {
+        match self.scan_slots {
+            Some(slots) => reader.prepare_selected(table, slots),
+            None => reader.prepare(table),
+        }
+    }
+
     fn primary_bounds<'key>(self, path: &PrimaryScan, values: &'key mut Vec<ScalarValue>) -> Result<Option<ScanBounds<'key>>, Error> {
         match path {
             PrimaryScan::Point(args) => crate::operator::access::point(args, self.parameters, values),
@@ -372,10 +381,7 @@ fn append_scans<R: StatementReader>(
             if let Some(metrics) = control.metrics { metrics.record(child, 0, LoopEnd::Exhausted); }
             continue;
         };
-        let store: &R::Storage = slot.insert(match branch.scan_slots {
-            Some(slots) => reader.prepare_selected(table, slots)?,
-            None => reader.prepare(table)?,
-        });
+        let store: &R::Storage = slot.insert(branch.prepare_scan(reader, table)?);
         let sample = control.metrics.map(|metrics| Invocation::new(metrics, child));
         let cursor = match control.metrics {
             Some(metrics) => reader.measured_scan(store, bounds, metrics.scan_owner(child))?,
@@ -805,19 +811,12 @@ fn instantiate_node<R: StatementReader>(
                             || build_left && condition.output == physical_plan::JoinOutput::Semi;
                         let layout = storage.layout::<R>();
                         let mut cursor = storage.scan(reader, ScanBounds::Full, None)?;
-                        // A direct table on the probe side has no instantiated
-                        // child. Count cursor reads, including a first empty read.
+                        // A direct table on the probe side has no instantiated child.
                         let mut probe = control.metrics.filter(|_| build_left)
                             .map(|_| crate::operator::ProbeStats::default());
-                        crate::operator::full_hash::execute(child, || {
-                            let row = cursor.advance()?;
-                            if let Some(stats) = &mut probe {
-                                stats.loops = 1;
-                                stats.rows += u64::from(row.is_some());
-                            }
-                            row.map(|row| row.into_row_values(layout)
-                                .map_err(|e| R::Error::from(Error::from(e)))).transpose()
-                        }, keys, *widths, build_left, condition.output, condition.left_nulls.is_some(), semi,
+                        crate::operator::full_hash::execute(child,
+                            || next_scan_row(&mut cursor, layout, probe.as_mut()),
+                            keys, *widths, build_left, condition.output, condition.left_nulls.is_some(), semi,
                         record_build, control, memory, run,
                         |row| qualify(row, condition, inputs, eval, reader, control, memory, &mut state))?;
                         if let (Some(metrics), Some(probe)) = (control.metrics, probe) {
@@ -835,15 +834,7 @@ fn instantiate_node<R: StatementReader>(
                         let layout = storage.layout::<R>();
                         let mut cursor = storage.scan(reader, ScanBounds::Full, None)?;
                         let mut reads = control.metrics.map(|_| crate::operator::ProbeStats::default());
-                        let next = || {
-                            let row = cursor.advance()?;
-                            if let Some(stats) = &mut reads {
-                                stats.loops = 1;
-                                stats.rows += u64::from(row.is_some());
-                            }
-                            row.map(|row| row.into_row_values(layout)
-                                .map_err(|e| R::Error::from(Error::from(e)))).transpose()
-                        };
+                        let next = || next_scan_row(&mut cursor, layout, reads.as_mut());
                         if let JoinMethod::MergeRightAnti { exclusion, candidate } = method {
                             crate::operator::merge_join::right_anti(child, next, *exclusion, *candidate, control, run)?;
                         } else {
@@ -874,9 +865,7 @@ fn instantiate_node<R: StatementReader>(
                     let mut counts = control.metrics.map(|_| Default::default());
                     crate::operator::nested_loop::preserve_right(child, || {
                         control.check()?;
-                        cursor.advance()?.map(|row| {
-                            row.into_row_values(layout).map_err(|e| R::Error::from(Error::from(e)))
-                        }).transpose()
+                        next_scan_row(&mut cursor, layout, None)
                     }, memory, run, counts.as_mut(), width, null_width, |row| {
                         control.check()?;
                         qualify(row, condition, inputs, eval, reader, control, memory, &mut state)
@@ -907,12 +896,7 @@ fn instantiate_node<R: StatementReader>(
                         let mut cursor = storage.scan(reader, bounds, Some((left, params, eval)))?;
                         Ok(Scan(move || {
                             control.check()?;
-                            cursor
-                                .advance()?
-                                .map(|row| {
-                                    row.into_row_values(layout).map_err(|e| R::Error::from(Error::from(e)))
-                                })
-                                .transpose()
+                            next_scan_row(&mut cursor, layout, None)
                         }))
                     },
                     memory,
@@ -1281,13 +1265,21 @@ fn validate_tables<R: StatementReader>(
     Ok(())
 }
 
-fn next_index_row<C: Cursor>(
-    cursor: &mut C, layout: &RowLayout,
-) -> Result<Option<Vec<ScalarValue>>, C::Error>
+fn next_scan_row<C: Cursor>(
+    cursor: &mut C,
+    layout: &RowLayout,
+    probe: Option<&mut crate::operator::ProbeStats>,
+) -> Result<Option<Row>, C::Error>
 where
     C::Error: From<Error>,
 {
-    Ok(cursor.advance()?.map(|row| row.into_row_values(layout).map_err(Error::from)).transpose()?)
+    let row = cursor.advance()?;
+    if let Some(stats) = probe {
+        // A cursor pulled once counts as one loop even if its first read is empty.
+        stats.loops = 1;
+        stats.rows += u64::from(row.is_some());
+    }
+    Ok(row.map(|row| row.into_row_values(layout).map_err(Error::from)).transpose()?)
 }
 
 fn index_rows<'a, R: IndexReader>(
@@ -1310,13 +1302,13 @@ fn index_rows<'a, R: IndexReader>(
     Ok(Scan(move || loop {
         control.check()?;
         if let Some(cursor) = &mut direct {
-            return next_index_row(cursor, layout);
+            return next_scan_row(cursor, layout, None);
         }
         let Some(key) = keys.as_mut().and_then(Iterator::next).transpose()? else {
             return Ok(None);
         };
         let mut point = reader.scan(table, ScanBounds::Encoded(key.as_ref()))?;
-        if let Some(row) = next_index_row(&mut point, layout)? {
+        if let Some(row) = next_scan_row(&mut point, layout, None)? {
             return Ok(Some(row));
         }
     }))
@@ -1338,16 +1330,13 @@ fn counted_probe_input<R: StatementReader>(
     control.check()?;
     let range = crate::operator::parallel::worker_ranges(ranges, worker.count)
         .nth(worker.id).ok_or(Error::InvalidProgram)?;
-    let storage = match inputs.scan_slots {
-        Some(slots) => reader.prepare_selected(table, slots)?,
-        None => reader.prepare(table)?,
-    };
+    let storage = inputs.prepare_scan(reader, table)?;
     let layout = R::layout(&storage);
     let snapshot = reader.snapshot(&storage, None)?;
     let mut cursor = snapshot.open(range)?;
     send_rows(Scan(|| {
         control.check()?;
-        next_index_row(&mut cursor, layout)
+        next_scan_row(&mut cursor, layout, None)
     }), &mut |pull| match control.metrics {
         Some(metrics) => measure(outer, metrics, pull, run),
         None => run(pull),
@@ -1364,10 +1353,7 @@ fn scan<R: StatementReader>(
 ) -> Result<(), R::Error> {
     control.check()?;
     let Operator::Scan { table, access } = owner else { return Err(R::invalid_row()) };
-    let prepare = || match inputs.scan_slots {
-        Some(slots) => reader.prepare_selected(table, slots),
-        None => reader.prepare(table),
-    };
+    let prepare = || inputs.prepare_scan(reader, table);
     match access {
         ScanAccess::Fulltext(search) => {
             let source = reader.fulltext(table, search)?;
@@ -1396,11 +1382,7 @@ fn scan<R: StatementReader>(
                             None => reader.scan(&storage, selection)?,
                         }),
                     };
-                    cursor
-                        .advance()?
-                        .map(|row| row.into_row_values(layout).map_err(Error::from))
-                        .transpose()
-                        .map_err(R::Error::from)
+                    next_scan_row(cursor, layout, None)
                 }),
                 run,
             )?;
@@ -1652,11 +1634,7 @@ fn scan<R: StatementReader>(
                         return Ok(None);
                     }
                     control.check()?;
-                    cursor
-                        .advance()?
-                        .map(|row| row.into_row_values(layout).map_err(Error::from))
-                        .transpose()
-                        .map_err(R::Error::from)
+                    next_scan_row(&mut cursor, layout, None)
                 }))
             };
             if workers.count() == 0 {
@@ -1783,19 +1761,20 @@ mod project_set;
 
 fn compare_probe_row(
     comparison: &physical_expr::PhysicalExpr,
+    left: &[ScalarValue],
     right: &[ScalarValue],
     parameters: &[ScalarValue],
     context: EvalContext<'_>,
-) -> Result<ScalarValue, Error> {
-    let left = context.outer.ok_or(Error::MissingInput)?;
-    comparison.evaluate_with_borrowed_input(|slot, ty| {
+) -> Result<values::Truth, Error> {
+    let result = comparison.evaluate_with_borrowed_input(|slot, ty| {
         let value = if slot.0 < left.len() {
             &left[slot.0]
         } else {
             right.get(slot.0 - left.len()).ok_or(Error::MissingInput)?
         };
         Ok(value.view(ty)?)
-    }, parameters, context)
+    }, parameters, context)?;
+    Ok(result.truth()?)
 }
 
 fn evaluate_probe<R: StatementReader>(
@@ -1842,8 +1821,8 @@ fn execute_probe<R: StatementReader>(
             for mut right in batch {
                 control.check()?;
                 if let ProbeKind::RowTest { comparison, any, .. } = &probe.kind {
-                    let truth = compare_probe_row(comparison, &right, parameters, context)?
-                        .truth().map_err(Error::from)?;
+                    let left = context.outer.ok_or(Error::MissingInput)?;
+                    let truth = compare_probe_row(comparison, left, &right, parameters, context)?;
                     match truth {
                         values::Truth::Unknown => result=Some(ScalarValue::NULL),
                         t if (t==values::Truth::True)==*any => {

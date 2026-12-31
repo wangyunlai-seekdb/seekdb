@@ -483,7 +483,7 @@ pub(crate) fn window_rows<E: From<Error> + From<MemoryLimit>>(
                     {
                         // The surviving prefix has already been accumulated by
                         // each successful inverse. Other states replay it.
-                        let mut group = super::Group::new(&[],&[],&frame.expressions)?;
+                        let mut group = super::Group::new(Vec::new(), &frame.expressions);
                         retained.resize(frame.expressions.len(),false);
                         overlap_end = previous.0[0].end;
                         let mut bytes = group.bytes();
@@ -515,7 +515,7 @@ pub(crate) fn window_rows<E: From<Error> + From<MemoryLimit>>(
                     _ => {
                         // Reused groups still own their variable-length
                         // payloads. Reset the reservation only on replacement.
-                        let group = super::Group::new(&[], &[], &frame.expressions)?;
+                        let group = super::Group::new(Vec::new(), &frame.expressions);
                         state_memory.resize(group.bytes())?;
                         group
                     }
