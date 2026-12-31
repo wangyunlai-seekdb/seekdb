@@ -151,6 +151,7 @@ impl Required {
                 keys: vec![keys],
                 build_left: true,
                 widths: (a.slots.len(), b.slots.len()),
+                outer_layout: None,
             },
             condition: JoinCondition {
                 predicates: Default::default(),

@@ -128,6 +128,7 @@ pub(super) fn build<C: PlanCatalog>(
                 build_left: true,
                 keys: keys.clone(),
                 widths: (slots.len(), inner.slots.len()),
+                outer_layout: None,
             },
             condition: JoinCondition {
                 output: if anti {

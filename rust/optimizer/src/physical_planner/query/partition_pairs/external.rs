@@ -233,6 +233,7 @@ pub(in super::super) fn apply<C: PlanCatalog>(
                 keys: vec![(InputSlot(i), InputSlot(k))],
                 widths: (x, z),
                 build_left: false,
+                outer_layout: None,
             },
             condition: condition(false),
         });

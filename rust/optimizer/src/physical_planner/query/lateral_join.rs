@@ -320,6 +320,7 @@ pub(super) fn reduce<T, I>(
         keys: vec![s.parent],
         build_left: true,
         widths: (s.first, branch.output.len()),
+        outer_layout: None,
     };
     if s.nullable && !s.strict_local {
         if s.parent.1 .0 > s.prefix {
@@ -428,6 +429,7 @@ pub(super) fn reduce<T, I>(
         keys: vec![parent],
         build_left: true,
         widths: (s.first, branch.output.len()),
+        outer_layout: None,
     };
     hash(&mut branch.root, child);
     if associate {

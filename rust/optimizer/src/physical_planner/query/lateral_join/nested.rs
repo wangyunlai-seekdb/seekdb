@@ -38,6 +38,7 @@ fn hash<T, I>(
         keys: vec![keys],
         widths,
         build_left,
+        outer_layout: None,
     };
 }
 

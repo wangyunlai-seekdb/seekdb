@@ -241,6 +241,7 @@ fn hash<T, I>(
             keys,
             build_left,
             widths,
+            outer_layout: None,
         },
         condition: JoinCondition {
             reuse: InnerReuse::Scan,

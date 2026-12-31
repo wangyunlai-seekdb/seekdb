@@ -458,6 +458,7 @@ impl Iterations {
             output: if verbose { columns } else { vec![] },
             fallbacks: 0,
             hash_agg: None,
+            hash_join: None,
             temp: None,
             buffer: None,
         });

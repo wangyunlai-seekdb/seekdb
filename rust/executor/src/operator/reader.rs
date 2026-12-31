@@ -151,6 +151,7 @@ pub struct NodeStats {
     pub rows: u64,
     pub sort: Option<SortStats>,
     pub hash_agg: Option<super::groups::HashAggStats>,
+    pub hash_join: Option<super::HashJoinStats>,
     pub rows_removed: Option<u64>,
     /// Subset of rows_removed first rejected by the bitmap recheck.
     pub recheck_removed: Option<u64>,
@@ -351,6 +352,29 @@ impl PlanMetrics {
             if node.hash_agg.is_none_or(|previous| previous.peak_kb <= stats.peak_kb) {
                 node.hash_agg = Some(stats);
             }
+        });
+    }
+
+    /// The batches of a hash join over one complete build; over rescans
+    /// the peaks compete and the I/O adds.
+    pub(crate) fn record_hash_join<T, I>(
+        &self,
+        node: &physical_plan::Operator<T, I>,
+        stats: super::HashJoinStats,
+    ) {
+        self.update(node, |node| {
+            node.hash_join = Some(match node.hash_join {
+                None => stats,
+                Some(mut previous) => {
+                    previous.spill.add(&stats.spill);
+                    previous.spill.spilled |= stats.spill.spilled;
+                    if previous.peak_kb < stats.peak_kb {
+                        previous.peak_kb = stats.peak_kb;
+                    }
+                    previous.skew_keys = previous.skew_keys.max(stats.skew_keys);
+                    previous
+                }
+            });
         });
     }
 

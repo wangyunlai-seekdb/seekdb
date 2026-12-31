@@ -214,6 +214,7 @@ impl Path {
                     keys: keys.clone(),
                     widths: (width, layout.len()),
                     build_left: rows < count,
+                    outer_layout: None,
                 };
                 let mut access = ScanAccess::Table(physical_plan::PrimaryScan::Serial(
                     physical_plan::PrimaryKeySelection::Full,

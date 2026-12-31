@@ -138,6 +138,7 @@ pub(in super::super) fn filter<T, I>(root: &mut Node<T, I>, slots: &[Vec<u64>]) 
                     keys: vec![key],
                     build_left: false,
                     widths: (left.len(), right.len()),
+                    outer_layout: None,
                 };
             }
         }

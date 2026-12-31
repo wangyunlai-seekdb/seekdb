@@ -116,6 +116,7 @@ pub(super) fn hash<T, I>(root: &mut Node<T, I>, left: usize, right: usize) {
         keys: vec![pair],
         build_left: false,
         widths: (lw, rw),
+        outer_layout: None,
     };
     let restore = (0..left)
         .chain(lw..lw + right)

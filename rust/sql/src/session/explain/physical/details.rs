@@ -30,6 +30,7 @@ pub(super) enum Detail<'a> {
     Rescan(&'static str, u64),
     Sort(&'a SortRun),
     HashAgg(&'a executor::HashAggStats),
+    HashJoin(&'a executor::HashJoinStats),
     Temp(&'a executor::SpillStats),
     Storage(usize, u64),
     Runs(u64, u64),
@@ -267,6 +268,14 @@ impl Step {
                 }
                 if let Some(label) = fallback.filter(|_| self.fallbacks > 0) {
                     emit(Rescan(label, self.fallbacks));
+                }
+                // A join that stayed in memory reports nothing: its one
+                // batch is the plan itself.
+                if let Some(stats) = &self.hash_join.filter(|stats| stats.spill.spilled) {
+                    emit(HashJoin(stats));
+                }
+                if let Some(temp) = &self.temp {
+                    emit(Temp(temp));
                 }
             }
             Operator::MergeOrder { keys, runs } => {

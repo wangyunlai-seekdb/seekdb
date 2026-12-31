@@ -283,6 +283,7 @@ impl Request {
                         keys: vec![(InputSlot(x), InputSlot(y))],
                         build_left: n < m,
                         widths: (x + 1, y + 1),
+                        outer_layout: None,
                     },
                     condition: JoinCondition {
                         reuse: InnerReuse::Scan,

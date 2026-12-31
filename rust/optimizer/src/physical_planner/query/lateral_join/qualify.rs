@@ -114,6 +114,7 @@ pub(in super::super) fn pull_key<T, I>(root: &mut Node<T, I>, width: usize) -> O
         keys: vec![(outer, InputSlot(index))],
         widths: (width, items.len()),
         build_left: false,
+        outer_layout: None,
     };
     Some(())
 }
@@ -533,6 +534,7 @@ pub(in super::super) fn partition_filter<C: super::super::PlanCatalog>(
         keys,
         build_left: true,
         widths,
+        outer_layout: None,
     };
     c.predicates = Default::default();
     Ok(())

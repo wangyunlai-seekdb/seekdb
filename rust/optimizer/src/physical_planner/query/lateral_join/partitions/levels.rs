@@ -421,6 +421,7 @@ impl Groups {
                     keys: self.keys.clone(),
                     widths: (self.left_width, self.right_layout.len()),
                     build_left: true,
+                    outer_layout: None,
                 },
                 condition: condition(false, JoinOutput::Matches),
             };

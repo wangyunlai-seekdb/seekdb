@@ -124,6 +124,7 @@ impl Plan {
                 runtime: rows.map_or(Runtime::NotRequested, |n| Runtime::measured(n, 1, None)),
                 fallbacks: 0,
                 hash_agg: None,
+                hash_join: None,
                 temp: None,
                 buffer: None,
             });
@@ -257,6 +258,7 @@ impl Plan {
                         children: vec![],
                         fallbacks: 0,
                         hash_agg: None,
+                        hash_join: None,
                         temp: None,
                         buffer: None,
                     }],
@@ -299,6 +301,7 @@ impl Plan {
                 runtime,
                 fallbacks: 0,
                 hash_agg: None,
+                hash_join: None,
                 temp: None,
                 buffer: None,
             }],
@@ -449,6 +452,7 @@ impl Plan {
             }],
             fallbacks: 0,
             hash_agg: None,
+            hash_join: None,
             temp: None,
             buffer: None,
         });
@@ -508,6 +512,7 @@ impl Plan {
                 runtime: Runtime::NotRequested,
                 fallbacks: 0,
                 hash_agg: None,
+                hash_join: None,
                 temp: None,
                 buffer: None,
             });
@@ -607,6 +612,7 @@ impl Plan {
             runtime: Runtime::NotRequested,
             fallbacks: 0,
             hash_agg: None,
+            hash_join: None,
             temp: None,
             buffer: None,
         })

@@ -71,7 +71,7 @@ pub(super) struct Join<E> {
 
 pub(super) struct HashProbe<E> {
     inner: Option<OwnedScan<E>>,
-    state: Option<crate::operator::full_hash::ProbeState>,
+    hybrid: Option<crate::operator::hash_join::Hybrid>,
     tests: Option<JoinState>,
 }
 
@@ -416,7 +416,7 @@ impl<
                 child(outer),
                 Box::new(HashProbe {
                     inner: None,
-                    state: None,
+                    hybrid: None,
                     tests: None,
                 }),
             ),
@@ -610,6 +610,8 @@ impl<
                             keys,
                             widths,
                             build_left,
+                            outer_layout,
+                            ..
                         },
                     condition,
                 },
@@ -642,44 +644,66 @@ impl<
                         Ok(row)
                     }
                 };
-                if hash.state.is_none() {
-                    let mut stored = 0;
-                    hash.state = Some(crate::operator::full_hash::ProbeState::build(
-                        || {
-                            let row = next(*build_left)?;
-                            stored += usize::from(row.is_some());
-                            Ok::<_, E>(row)
+                // The build side is read once, in batches; the hybrid join
+                // spills it past the hash target and replays the batches.
+                if hash.hybrid.is_none() {
+                    let spec = crate::operator::hash_join::JoinSpec {
+                        slots: keys.clone(), widths: *widths, build_left: *build_left,
+                        output: condition.output,
+                        preserve_right: condition.left_nulls.is_some(),
+                        emit_build_once: *build_left && condition.output == physical_plan::JoinOutput::Semi,
+                    };
+                    let storage = reader.prepare(table)?;
+                    let inner_layout = R::layout(&storage);
+                    let layouts = if *build_left {
+                        (outer_layout.as_deref(), Some(inner_layout))
+                    } else {
+                        (Some(inner_layout), outer_layout.as_deref())
+                    };
+                    let mut hybrid = crate::operator::hash_join::Hybrid::new(spec, layouts, memory);
+                    let rows = hybrid.build(
+                        |max| {
+                            let mut rows = Vec::new();
+                            while rows.len() < max.get() {
+                                let Some(row) = next(*build_left)? else { break };
+                                rows.push(row);
+                            }
+                            Ok::<_, E>((!rows.is_empty()).then_some(rows))
                         },
-                        keys,
-                        *build_left,
                         control,
-                        memory,
-                    )?);
+                    )?;
                     if let Some(metrics) = control.metrics {
-                        metrics.record_build(node, stored as u64, Some(stored));
+                        metrics.record_build(node, rows as u64, Some(rows));
                     }
+                    hash.hybrid = Some(hybrid);
                 }
                 let tests = hash
                     .tests
                     .get_or_insert_with(|| JoinState::new(condition, control));
-                let result = hash.state.as_mut().ok_or_else(R::invalid_row)?.pull(
-                    || next(!*build_left),
-                    keys,
-                    *widths,
-                    *build_left,
-                    condition.output,
-                    condition.left_nulls.is_some(),
-                    *build_left && condition.output == physical_plan::JoinOutput::Semi,
+                let result = hash.hybrid.as_mut().ok_or_else(R::invalid_row)?.pull(
+                    |max| {
+                        let mut rows = Vec::new();
+                        while rows.len() < max.get() {
+                            let Some(row) = next(!*build_left)? else { break };
+                            rows.push(row);
+                        }
+                        Ok::<_, E>((!rows.is_empty()).then_some(rows))
+                    },
                     control,
                     max,
-                    |row| {
+                    &mut |row| {
                         qualify(
                             row, condition, ctx.inputs, eval, reader, control, memory, tests,
                         )
                     },
-                );
+                )?;
+                if result.is_none() {
+                    if let Some(metrics) = control.metrics {
+                        metrics.record_hash_join(node, hash.hybrid.as_mut().ok_or_else(R::invalid_row)?.stats());
+                    }
+                }
                 tests.record_pull(control, node, probes);
-                result
+                Ok(result)
             }
             (Self::Join(child, state), N::IndexNestedLoopJoin(join)) => {
                 let tests = state

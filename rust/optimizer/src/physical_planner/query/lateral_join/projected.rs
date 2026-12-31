@@ -177,6 +177,7 @@ pub(in super::super) fn reduce<C: PlanCatalog>(
                 keys: vec![parent],
                 build_left: true,
                 widths: (left.len(), right.len()),
+                outer_layout: None,
             };
         }
         _ => {}

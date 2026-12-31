@@ -153,6 +153,7 @@ fn rebind<T, I>(root: &mut Node<T, I>, skip: usize, width: usize) -> Option<()> 
             keys: vec![key],
             build_left: true,
             widths,
+            outer_layout: None,
         };
     }
     Some(())

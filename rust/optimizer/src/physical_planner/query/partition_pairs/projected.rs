@@ -381,6 +381,7 @@ impl Request {
                     keys: vec![self.keys],
                     build_left,
                     widths: (l.fields.len(), r.fields.len()),
+                    outer_layout: None,
                 },
                 condition: JoinCondition {
                     output: condition.output,

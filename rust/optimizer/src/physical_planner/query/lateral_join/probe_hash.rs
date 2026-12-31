@@ -230,6 +230,7 @@ pub(in super::super) fn apply<C: PlanCatalog>(
         keys,
         build_left: false,
         widths: (a.len(), b.len() + 1),
+        outer_layout: None,
     };
     filters.clear();
     Ok(())

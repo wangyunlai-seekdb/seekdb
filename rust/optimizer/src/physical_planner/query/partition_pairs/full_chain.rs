@@ -189,6 +189,7 @@ fn join<T, I>(
             keys,
             build_left: false,
             widths: (w + extra, n),
+            outer_layout: None,
         },
         condition: JoinCondition {
             output: JoinOutput::PreserveLeft { null_width: n },

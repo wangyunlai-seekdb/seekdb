@@ -117,6 +117,7 @@ pub(in super::super) fn keyed_hash<T, I>(
             keys,
             widths: (width, n),
             build_left,
+            outer_layout: None,
         },
     }
 }
