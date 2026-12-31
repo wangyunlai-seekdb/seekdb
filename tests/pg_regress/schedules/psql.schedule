@@ -5,3 +5,4 @@ test: spill_settings
 test: spill_budget
 test: spill_cte
 test: spill_not_materialized
+test: spill_recursive

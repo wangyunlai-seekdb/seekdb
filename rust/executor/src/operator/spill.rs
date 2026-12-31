@@ -733,11 +733,14 @@ impl SpillPartition {
 
     /// Sequential reader for partitions written with `append_row`.
     pub fn reader(&mut self) -> Result<SpillReader<'_>, Error> {
+        self.reader_from(0)
+    }
+
+    /// A sequential reader starting at `offset`, a frame boundary of this
+    /// file: where an earlier reader stopped (`SpillReader::position`).
+    pub fn reader_from(&mut self, offset: u64) -> Result<SpillReader<'_>, Error> {
         self.flush()?;
-        Ok(SpillReader {
-            partition: self,
-            pos: 0,
-        })
+        Ok(SpillReader { partition: self, pos: offset })
     }
 
     /// This file's I/O so far, without run or partition counts.
@@ -779,12 +782,39 @@ impl Drop for SpillPartition {
     }
 }
 
+/// Sequential reader over the `[u32 length][row]` frames of one partition.
 pub(crate) struct SpillReader<'a> {
     partition: &'a mut SpillPartition,
     pos: u64,
 }
 
 impl SpillReader<'_> {
+    /// Offset of the next frame. A reader opened at this position resumes
+    /// the scan; the frames before it have been consumed.
+    pub fn position(&self) -> u64 {
+        self.pos
+    }
+
+    /// Up to `max` rows within `bytes` of frame data, or `None` once the
+    /// file is exhausted. A row is never split across batches, so a batch
+    /// may exceed `bytes` by its last row.
+    pub fn next_batch(
+        &mut self,
+        codec: &RowCodec,
+        max: usize,
+        bytes: usize,
+    ) -> Result<Option<Vec<Vec<ScalarValue>>>, Error> {
+        let mut rows = Vec::new();
+        let mut read = 0usize;
+        while rows.len() < max && read < bytes {
+            let start = self.pos;
+            let Some(row) = self.next_row(codec)? else { break };
+            read = read.saturating_add((self.pos - start) as usize);
+            rows.push(row);
+        }
+        Ok((!rows.is_empty()).then_some(rows))
+    }
+
     pub fn next_row(&mut self, codec: &RowCodec) -> Result<Option<Vec<ScalarValue>>, Error> {
         if self.pos >= self.partition.length {
             return Ok(None);

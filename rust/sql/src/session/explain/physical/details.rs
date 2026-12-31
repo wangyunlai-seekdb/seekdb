@@ -91,6 +91,18 @@ impl Step {
                 for (key, value) in &union.traversal {
                     emit(Text(key, value));
                 }
+                if let Some(table) = &union.working {
+                    let text = format!(
+                        "rows={} memory={}kB disk={}kB",
+                        table.rows,
+                        table.memory_bytes / 1024,
+                        table.disk_bytes / 1024
+                    );
+                    emit(Text("Working Table", &text));
+                    if table.spill.spilled {
+                        emit(Temp(&table.spill));
+                    }
+                }
             }
             Operator::BitmapIndex { condition, .. } => {
                 if let Some(condition) = condition {

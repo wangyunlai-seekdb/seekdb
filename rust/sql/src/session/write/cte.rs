@@ -381,8 +381,10 @@ pub(in crate::session) trait Visitor {
     fn skipped(&mut self, _access: &Access<'_>, _query: QuerySource<'_>, _owner: Definition<'_>)
         -> error::Result<()> { Ok(()) }
 
+    /// `working` is the working table at its largest over the iterations.
     fn complete(&mut self, _owner: Definition<'_>, _distinct: bool,
-        _traversal: &physical_expr::traversal::Traversal, _result: &CommonRows)
+        _traversal: &physical_expr::traversal::Traversal, _result: &CommonRows,
+        _working: executor::WorkingTable)
         -> error::Result<()> { Ok(()) }
 }
 
@@ -688,9 +690,19 @@ fn walk_bounded(
             let mut started = false;
             let mut depth = 0i64;
             let mut result = executor::SpillBuffer::new(layout.clone(), target, &memory);
+            let mut working = executor::WorkingTable::default();
             loop {
                 control.check()?;
                 let work = common.last_mut().ok_or_else(sql_error::invalid_row)?;
+                // Each iteration scans the whole previous one: the working
+                // table is this buffer, before the step replaces it.
+                working.rows = working.rows.max(work.rows.len() as u64);
+                working.memory_bytes = working.memory_bytes.max(work.rows.memory_bytes());
+                working.disk_bytes = working.disk_bytes.max(work.rows.disk_bytes());
+                let stats = work.rows.stats();
+                if stats.spilled {
+                    working.account(&stats);
+                }
                 if demand.is_some_and(|n| result.len().saturating_add(work.rows.len()) >= n) {
                     drain(&work.rows, &mut result)?;
                     work.rows = std::sync::Arc::new(result);
@@ -759,7 +771,7 @@ fn walk_bounded(
             }
             let work = common.last_mut().ok_or_else(sql_error::invalid_row)?;
             work.implicit_suffix = None;
-            visit.complete(owner, distinct, &traversal, work)?;
+            visit.complete(owner, distinct, &traversal, work, working)?;
         }
     }
     Ok(common)

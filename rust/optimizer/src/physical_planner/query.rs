@@ -2195,6 +2195,12 @@ impl<'a, C: PlanCatalog> PhysicalPlanBuilder<'a, C> {
             let expressions: Vec<_> = projection.iter().map(|p| bindings.expression(&p.expression))
                 .collect::<Result<_, _>>()?;
             seed.parameter_types.extend(bindings.parameter_types());
+            // What the node emits: the recursive projection, then the
+            // traversal columns. The frontier spills its rows in this layout.
+            let mut layout: Vec<_> = expressions
+                .iter()
+                .map(|expression| sql_types::ColumnDesc::new(expression.result_type().clone(), true))
+                .collect();
             let traversal = if let Some((spec, targets)) = traversal {
                 use physical_expr::traversal::{Traversal, TraversalKey, Cycle};
                 let mut state = Traversal::default();
@@ -2219,7 +2225,9 @@ impl<'a, C: PlanCatalog> PhysicalPlanBuilder<'a, C> {
                 }
                 let mut columns = seed.plan.output.columns().to_vec();
                 for column in targets.into_iter().skip(width) {
-                    columns.push(sql_types::ColumnDesc::new(column.sql_type.clone().ok_or(Unsupported)?, true));
+                    let descriptor = sql_types::ColumnDesc::new(column.sql_type.clone().ok_or(Unsupported)?, true);
+                    columns.push(descriptor.clone());
+                    layout.push(descriptor);
                     seed.output_columns.push(column);
                 }
                 seed.plan.output = sql_types::RowLayout::new(columns);
@@ -2231,6 +2239,7 @@ impl<'a, C: PlanCatalog> PhysicalPlanBuilder<'a, C> {
             seed.plan.root = Operator::Recursive {
                 lookup,
                 traversal,
+                layout: std::sync::Arc::new(sql_types::RowLayout::new(layout)),
                 joined,
                 input: Box::new(seed.plan.root),
                 parent_width: parents.iter().flat_map(|scope| scope.iter()).map(Vec::len).sum(),

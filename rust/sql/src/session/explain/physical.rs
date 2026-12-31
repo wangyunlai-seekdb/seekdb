@@ -1687,6 +1687,14 @@ impl<'a> Description<'a> {
                     }
                 }
                 Source::Node(node) => {
+                    if let Operator::Recursive(union) = &mut step.op {
+                        // The frontier is measured per visit of the node;
+                        // only a recursion that reached its term has one.
+                        union.working = metrics
+                            .recursive(node)
+                            .filter(|stats| stats.work.loops > 0)
+                            .map(|stats| stats.working_table);
+                    }
                     if let Operator::Membership {
                         restrictions,
                         prefilter,

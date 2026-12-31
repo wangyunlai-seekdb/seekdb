@@ -861,6 +861,9 @@ pub enum Operator<T, I> {
     Recursive {
         lookup: Option<(usize, usize)>,
         traversal: Option<Box<physical_expr::traversal::Traversal>>,
+        /// The rows the node emits: the recursive projection followed by
+        /// the traversal columns. The frontier spills rows in this layout.
+        layout: Arc<RowLayout>,
         input: Box<Self>,
         joined: Option<(usize, T)>,
         parent_width: usize,
