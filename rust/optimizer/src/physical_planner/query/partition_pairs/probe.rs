@@ -31,56 +31,20 @@ pub(in super::super) fn candidate<C: PlanCatalog>(
     node: &LogicalPlan<'_>,
     catalog: &C,
 ) -> Option<Input> {
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Left,
-        conditions,
-        on_probes,
-        lock: None,
-    } = node
-    else {
+    let (left, right, [condition]) = shape::logical_join(node, JoinKind::Left)? else {
         return None;
     };
-    let [Predicate::Compare {
-        left: a,
-        right: b,
-        operator,
-        ..
-    }] = conditions.as_slice()
-    else {
-        return None;
-    };
-    if access::key_comparison(*operator) != Some(query::Comparison::Eq)
-        || a.sql_type() != b.sql_type()
-        || plain_scan(left) != Some(0)
-        || !on_probes.is_empty()
-        || !conditions.iter().all(Predicate::is_immutable)
-    {
+    let (a, b) = access::equality_operands(condition)?;
+    if a.sql_type() != b.sql_type() || plain_scan(left) != Some(0) || !condition.is_immutable() {
         return None;
     }
-    let LogicalPlan::Inline {
-        input,
-        lateral: false,
-        row_presence: false,
-        ..
-    } = right.as_ref()
-    else {
+    let (input, columns, []) = shape::inline_projection(right)? else {
         return None;
     };
-    let LogicalPlan::Project {
-        input,
-        columns,
-        final_outputs,
-        ..
-    } = input.as_ref()
-    else {
-        return None;
-    };
-    if !final_outputs.is_empty() || !columns.iter().all(|c| c.expression.is_immutable()) {
+    if !columns.iter().all(|c| c.expression.is_immutable()) {
         return None;
     }
-    let scan = match input.as_ref() {
+    let scan = match input {
         LogicalPlan::Filter { input, predicates }
             if predicates.iter().all(Predicate::is_immutable) =>
         {
@@ -91,30 +55,12 @@ pub(in super::super) fn candidate<C: PlanCatalog>(
     if plain_scan(scan) == Some(0) {
         return Some(Input::Single);
     }
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Inner,
-        conditions,
-        on_probes,
-        lock: None,
-    } = scan
-    else {
+    let (left, right, [condition]) = shape::logical_join(scan, JoinKind::Inner)? else {
         return None;
     };
-    let [Predicate::Compare {
-        left: a,
-        right: b,
-        operator,
-        ..
-    }] = conditions.as_slice()
-    else {
-        return None;
-    };
+    let (a, b) = access::equality_operands(condition)?;
     if plain_scan(left) != Some(0)
         || plain_scan(right) != Some(1)
-        || !on_probes.is_empty()
-        || access::key_comparison(*operator) != Some(query::Comparison::Eq)
         || a.sql_type() != b.sql_type()
         || !catalog.covering_scans_enabled()
     {

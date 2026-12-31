@@ -53,19 +53,23 @@ struct Link {
 }
 
 fn plain_scan(scan: &LogicalPlan<'_>) -> Option<usize> {
-    let LogicalPlan::Scan {
-        table,
-        relation,
-        lock: None,
-    } = scan
-    else {
-        return None;
-    };
-    (table.index_hints.is_none()
-        && table.sampling.is_none()
-        && table.snapshot.is_none()
-        && table.partitions.is_none())
-    .then_some(relation.0)
+    let (relation, table) = shape::logical_scan(scan)?;
+    (table.snapshot.is_none() && table.partitions.is_none()).then_some(relation.0)
+}
+
+fn filtered_scan<T, I>(
+    table: T,
+    predicates: &[std::sync::Arc<physical_expr::PhysicalExpr>],
+) -> Node<T, I> {
+    let scan = outer_node(Inner::Table(table));
+    if predicates.is_empty() {
+        scan
+    } else {
+        Node::Filter {
+            input: Box::new(scan),
+            predicates: physical_expr::ExpressionGroup::predicates(predicates.to_vec()),
+        }
+    }
 }
 
 pub(super) struct Path {

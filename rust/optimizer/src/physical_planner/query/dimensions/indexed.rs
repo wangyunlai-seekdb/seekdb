@@ -27,19 +27,10 @@ pub(super) struct Lookup<I> {
 }
 
 fn equality(p: &Predicate) -> Option<(&Expr, &Expr)> {
-    let Predicate::Compare {
-        operator,
-        left,
-        right,
-        ..
-    } = p
-    else {
-        return None;
-    };
-    if access::key_comparison(*operator) != Some(Comparison::Eq)
-        || ![left, right]
-            .iter()
-            .all(|e| e.sql_type().is_some_and(|t| t.is_signed_integer()))
+    let (left, right) = access::equality_operands(p)?;
+    if ![left, right]
+        .iter()
+        .all(|e| e.sql_type().is_some_and(|t| t.is_signed_integer()))
     {
         return None;
     }

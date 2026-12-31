@@ -65,6 +65,38 @@ pub fn full_hash_clause(conditions: &[Predicate], right_range: usize) -> Option<
 pub use crate::access::key_comparison;
 pub(super) use crate::access::signed_key_pair;
 
+/// Exact key equality only. Each access path still validates its input types.
+pub(super) fn equality_operands(predicate: &Predicate) -> Option<(&Expr, &Expr)> {
+    let Predicate::Compare {
+        left,
+        right,
+        operator,
+        ..
+    } = predicate
+    else {
+        return None;
+    };
+    (key_comparison(*operator) == Some(Comparison::Eq)).then_some((left, right))
+}
+
+pub(super) fn column_equality(predicate: &Predicate) -> Option<(&Var, &Var)> {
+    match equality_operands(predicate)? {
+        (Expr::Column(ColumnRef::Column(left)), Expr::Column(ColumnRef::Column(right))) => {
+            Some((left, right))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn signed_literal_equality(predicate: &Predicate) -> Option<(&Expr, i64)> {
+    match equality_operands(predicate)? {
+        (expr, Expr::SignedInteger { value, .. }) | (Expr::SignedInteger { value, .. }, expr) => {
+            Some((expr, *value))
+        }
+        _ => None,
+    }
+}
+
 /// Building a reusable inner input can visit rows a short-circuiting
 /// probe would skip. Only move direct tests that cannot throw or call
 /// user code, even when there are no matching outer rows.
@@ -160,8 +192,7 @@ pub(super) use crate::physical_planner::join::placement::{prefix_filter, selecti
 pub(super) fn record_keys(
     condition: &Predicate, inner: RelationIndex, slots: &[Vec<u64>],
 ) -> Option<(physical_plan::RecordKey, physical_plan::RecordKey)> {
-    let Predicate::Compare { operator, left, right, .. } = condition else { return None };
-    if key_comparison(*operator) != Some(Comparison::Eq) { return None; }
+    let (left, right) = equality_operands(condition)?;
     let field = |expr: &Expr| {
         let Expr::Call { function: query::Function::Field(index), operands, return_type, .. } = expr else { return None };
         let [Expr::Column(ColumnRef::Column(var))] = operands.as_ref() else { return None };

@@ -31,43 +31,22 @@ pub(super) struct Request {
 }
 
 pub(super) fn request(node: &LogicalPlan<'_>, first_row: bool, reverse: bool) -> Option<Request> {
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Inner,
-        conditions,
-        on_probes,
-        lock: None,
-    } = node
-    else {
-        return None;
-    };
+    let (left, right, conditions) = super::shape::logical_join(node, JoinKind::Inner)?;
     // A first-row probe can reverse a filtered inner join whether its
     // driver restriction is still in ON or already attached to the scan.
-    let (right, local) = match right.as_ref() {
+    let (right, local) = match right {
         LogicalPlan::Filter { input, predicates } if first_row => (input.as_ref(), predicates.as_slice()),
         scan => (scan, &[][..]),
     };
     super::shape::logical_scan(right)?;
-    if !on_probes.is_empty() {
-        return None;
-    }
     let (filters, joins): (Vec<_>, Vec<_>) = conditions.iter().chain(local).cloned().partition(|p| {
         matches!(p, Predicate::Compare { left: Expr::Column(ColumnRef::Column(v)), right, .. }
             if v.relation.0 == 1 && !right.depends_on_row() && right.is_immutable() && p.is_immutable())
     });
-    let [Predicate::Compare {
-        left: a,
-        right: b,
-        operator,
-        ..
-    }] = joins.as_slice()
-    else {
+    let [condition] = joins.as_slice() else {
         return None;
     };
-    if crate::access::key_comparison(*operator) != Some(query::Comparison::Eq) {
-        return None;
-    }
+    let (a, b) = super::access::equality_operands(condition)?;
     let (key, outer) = match (a, b) {
         (Expr::Column(ColumnRef::Column(v)), expr) if v.relation.0 == 1 => (expr, v),
         (expr, Expr::Column(ColumnRef::Column(v))) if v.relation.0 == 1 => (expr, v),
@@ -79,7 +58,7 @@ pub(super) fn request(node: &LogicalPlan<'_>, first_row: bool, reverse: bool) ->
     }
     if let LogicalPlan::Scan {
         table, lock: None, ..
-    } = &**left
+    } = left
     {
         if !(first_row && !filters.is_empty() || reverse && filters.is_empty())
             || table.index_hints.is_some()
@@ -102,7 +81,7 @@ pub(super) fn request(node: &LogicalPlan<'_>, first_row: bool, reverse: bool) ->
         input,
         lateral: false,
         ..
-    } = &**left
+    } = left
     else {
         return None;
     };
@@ -164,21 +143,13 @@ pub(super) fn repeated_lookup<C: PlanCatalog>(
 ) -> Result<Option<Request>, C::Error> {
     use crate::physical_planner::{cost, join};
     use query::RelationIndex;
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Inner,
-        conditions,
-        on_probes,
-        lock: None,
-    } = node
-    else {
+    let Some((left, right, conditions)) = super::shape::logical_join(node, JoinKind::Inner) else {
         return Ok(None);
     };
-    if !on_probes.is_empty() || catalog.locks_rows() {
+    if catalog.locks_rows() {
         return Ok(None);
     }
-    let (right, local) = match &**right {
+    let (right, local) = match right {
         LogicalPlan::Filter { input, predicates } => (&**input, predicates.as_slice()),
         other => (other, &[][..]),
     };
@@ -193,7 +164,7 @@ pub(super) fn repeated_lookup<C: PlanCatalog>(
             lock: None,
             ..
         },
-    ) = (&**left, right)
+    ) = (left, right)
     else {
         return Ok(None);
     };
@@ -413,18 +384,10 @@ pub(super) fn scalar_key(catalog: &impl PlanCatalog, probe: &crate::RowProbe<'_>
 }
 
 fn correlation(filters: &[Predicate]) -> Option<(&query::Var, &query::Var)> {
-    let [Predicate::Compare {
-        left,
-        right,
-        operator,
-        ..
-    }] = filters
-    else {
+    let [condition] = filters else {
         return None;
     };
-    if crate::access::key_comparison(*operator) != Some(query::Comparison::Eq) {
-        return None;
-    }
+    let (left, right) = super::access::equality_operands(condition)?;
     let (column, parameter) = match (left, right) {
         (
             Expr::Column(ColumnRef::Column(v)),
@@ -487,20 +450,12 @@ pub(super) fn repeat_after_lookup(
     probes: &[(usize, crate::ScalarProbe<'_>)],
     spec: &super::ProjectionSpec<'_>,
 ) -> bool {
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Inner,
-        conditions,
-        on_probes,
-        lock: None,
-    } = outer
-    else {
+    let Some((left, right, [])) = super::shape::logical_join(outer, JoinKind::Inner) else {
         return false;
     };
     let LogicalPlan::Scan {
         table, lock: None, ..
-    } = &**left
+    } = left
     else {
         return false;
     };
@@ -509,13 +464,11 @@ pub(super) fn repeat_after_lookup(
         probes: arguments,
         ordinality: false,
         ..
-    } = &**right
+    } = right
     else {
         return false;
     };
-    if !conditions.is_empty()
-        || !on_probes.is_empty()
-        || !arguments.is_empty()
+    if !arguments.is_empty()
         || !super::product::series_size(argument).is_some_and(|n| n > 1)
         || table.sampling.is_some()
         || table.snapshot.is_some()

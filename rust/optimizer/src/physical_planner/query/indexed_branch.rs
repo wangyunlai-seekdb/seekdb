@@ -45,46 +45,20 @@ pub(super) fn request(node: &LogicalPlan<'_>, spec: &ProjectionSpec<'_>) -> Opti
     {
         return None;
     }
-    let LogicalPlan::Join {
-        kind: JoinKind::Inner,
-        left,
-        right,
-        lock: None,
-        conditions,
-        on_probes,
-    } = node
-    else {
+    let (left, right, [test]) = super::shape::logical_join(node, JoinKind::Inner)? else {
         return None;
     };
-    let [test] = conditions.as_slice() else {
-        return None;
-    };
-    if super::shape::logical_scan(right).is_none()
-        || !on_probes.is_empty()
-        || access::join_equality(test, RelationIndex(2))?.0.relation.0 != 0
-    {
+    super::shape::logical_scan(right)?;
+    if access::join_equality(test, RelationIndex(2))?.0.relation.0 != 0 {
         return None;
     }
-    let LogicalPlan::Join {
-        kind: JoinKind::Inner,
-        left,
-        right,
-        lock: None,
-        conditions,
-        on_probes,
-    } = &**left
-    else {
-        return None;
-    };
-    let [test] = conditions.as_slice() else {
+    let (left, right, [test]) = super::shape::logical_join(left, JoinKind::Inner)? else {
         return None;
     };
     let (a, b) = access::join_equality(test, RelationIndex(1))?;
-    if super::shape::logical_scan(left).is_none()
-        || super::shape::logical_scan(right).is_none()
-        || !on_probes.is_empty()
-        || !a.column_type.sql_type.is_signed_integer()
-    {
+    super::shape::logical_scan(left)?;
+    super::shape::logical_scan(right)?;
+    if !a.column_type.sql_type.is_signed_integer() {
         return None;
     }
     // A covered probe can provide just its key. Keep the existing plan

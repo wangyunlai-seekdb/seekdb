@@ -348,36 +348,26 @@ pub(super) fn parallel_semi<C: PlanCatalog>(
     else {
         return Ok(None);
     };
-    let [Predicate::Compare {
-        left,
-        right,
-        operator,
-        ..
-    }] = conditions
-    else {
+    let [condition] = conditions else {
         return Ok(None);
     };
-    if super::access::key_comparison(*operator)!=Some(Comparison::Eq) || filters.is_empty() ||
-        !filters.iter().all(|p|matches!(p,Predicate::Compare{left:Expr::Column(_),right:Expr::SignedInteger{..},operator,..}
-            if super::access::key_comparison(*operator).is_some() && p.is_immutable())){
+    let Some((left, right)) = super::access::equality_operands(condition) else {
+        return Ok(None);
+    };
+    if filters.is_empty()
+        || !filters.iter().all(|p| {
+            matches!(p, Predicate::Compare {
+                left: Expr::Column(_),
+                right: Expr::SignedInteger { .. },
+                operator,
+                ..
+            } if super::access::key_comparison(*operator).is_some() && p.is_immutable())
+        })
+    {
         return Ok(None);
     }
-    let (a, b) = match (left, right) {
-        (
-            Expr::OuterColumn {
-                levels: 1,
-                value: ColumnRef::Column(a),
-            },
-            Expr::Column(ColumnRef::Column(b)),
-        )
-        | (
-            Expr::Column(ColumnRef::Column(b)),
-            Expr::OuterColumn {
-                levels: 1,
-                value: ColumnRef::Column(a),
-            },
-        ) => (a, b),
-        _ => return Ok(None),
+    let Some((a, b)) = super::shape::correlated_columns(left, right) else {
+        return Ok(None);
     };
     if !a.column_type.sql_type.is_signed_integer() || !b.column_type.sql_type.is_signed_integer() {
         return Ok(None);
@@ -454,23 +444,11 @@ pub(super) fn unique_probe<C: PlanCatalog>(
         if !p.is_immutable() {
             return Ok(None);
         }
-        let (a, b) = match (left, right) {
-            (
-                Expr::OuterColumn {
-                    levels: 1,
-                    value: ColumnRef::Column(a),
-                },
-                Expr::Column(ColumnRef::Column(b)),
-            )
-            | (
-                Expr::Column(ColumnRef::Column(b)),
-                Expr::OuterColumn {
-                    levels: 1,
-                    value: ColumnRef::Column(a),
-                },
-            ) => (a, b),
-            (Expr::Column(ColumnRef::Column(_)), Expr::SignedInteger { .. }) => continue,
-            _ => return Ok(None),
+        if matches!((left, right), (Expr::Column(ColumnRef::Column(_)), Expr::SignedInteger { .. })) {
+            continue;
+        }
+        let Some((a, b)) = super::shape::correlated_columns(left, right) else {
+            return Ok(None);
         };
         if probe.is_some()
             || op != Comparison::Eq

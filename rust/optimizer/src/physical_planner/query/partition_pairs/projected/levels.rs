@@ -51,18 +51,7 @@ pub(in super::super::super) fn equality(p: &Predicate) -> Option<[&Var; 2]> {
 }
 
 pub(in super::super) fn variables(p: &Predicate) -> Option<[&Var; 2]> {
-    let Predicate::Compare {
-        left,
-        right,
-        operator,
-        ..
-    } = p
-    else {
-        return None;
-    };
-    if access::key_comparison(*operator) != Some(query::Comparison::Eq) {
-        return None;
-    }
+    let (left, right) = access::equality_operands(p)?;
     let (a, b) = (left.sql_type()?, right.sql_type()?);
     if !((a.is_signed_integer() || matches!(a.oid(), Oid::FLOAT4 | Oid::FLOAT8)) && a == b)
         && ![a, b].iter().all(|t| {
@@ -361,7 +350,7 @@ impl Request {
                 count += estimate(catalog, &table, tests[side], n)?;
                 children.push(match &scans {
                     Some(inputs) => inputs[side].branch(table),
-                    None => computed::chain::filtered(table, &filters[side]),
+                    None => filtered_scan(table, &filters[side]),
                 });
             }
             let node = if children.len() == 1 {

@@ -29,36 +29,8 @@ pub(in super::super) struct Request {
     check: Predicate,
 }
 
-fn join<'a, 's>(
-    n: &'a LogicalPlan<'s>,
-) -> Option<(&'a LogicalPlan<'s>, &'a LogicalPlan<'s>, &'a [Predicate])> {
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Inner,
-        conditions,
-        on_probes,
-        lock: None,
-    } = n
-    else {
-        return None;
-    };
-    on_probes.is_empty().then_some((left, right, conditions))
-}
-
 fn equality(p: &Predicate) -> Option<(&Expr, &Expr)> {
-    let Predicate::Compare {
-        operator,
-        left,
-        right,
-        ..
-    } = p
-    else {
-        return None;
-    };
-    if access::key_comparison(*operator) != Some(query::Comparison::Eq) {
-        return None;
-    }
+    let (left, right) = access::equality_operands(p)?;
     match (left, right) {
         (Expr::Column(ColumnRef::Column(v)), e) if v.relation.0 == 2 => Some((left, e)),
         (e, Expr::Column(ColumnRef::Column(v))) if v.relation.0 == 2 => Some((right, e)),
@@ -67,7 +39,7 @@ fn equality(p: &Predicate) -> Option<(&Expr, &Expr)> {
 }
 
 pub(in super::super) fn request(n: &LogicalPlan<'_>) -> Option<Request> {
-    let (caller, arm, []) = join(n)? else {
+    let (caller, arm, []) = shape::logical_join(n, JoinKind::Inner)? else {
         return None;
     };
     if !shape::scan_at(caller, 0) {
@@ -104,14 +76,14 @@ pub(in super::super) fn request(n: &LogicalPlan<'_>) -> Option<Request> {
     let [lookup] = predicates.as_slice() else {
         return None;
     };
-    let (l, r, on) = join(input)?;
+    let (l, r, on) = shape::logical_join(input, JoinKind::Inner)?;
     let (driver, single, seek, check) = if let [test] = on {
-        let (driver, single, []) = join(l)? else {
+        let (driver, single, []) = shape::logical_join(l, JoinKind::Inner)? else {
             return None;
         };
         (driver, single, r, test)
     } else {
-        let (single, seek, [test]) = join(r)? else {
+        let (single, seek, [test]) = shape::logical_join(r, JoinKind::Inner)? else {
             return None;
         };
         if !on.is_empty() {

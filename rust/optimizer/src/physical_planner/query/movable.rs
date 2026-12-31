@@ -41,37 +41,16 @@ pub(super) fn request(node: &LogicalPlan<'_>, filters: &[Predicate]) -> Option<R
     if v.relation.0 != 0 || access::key_comparison(*operator) != Some(Comparison::Eq) {
         return None;
     }
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Left,
-        conditions,
-        on_probes,
-        lock: None,
-    } = node
-    else {
-        return None;
-    };
-    if !on_probes.is_empty() || conditions.iter().any(|p| !p.is_immutable()) {
+    let (left, right, conditions) = super::shape::logical_join(node, JoinKind::Left)?;
+    if conditions.iter().any(|p| !p.is_immutable()) {
         return None;
     }
-    let LogicalPlan::Join {
-        left: middle,
-        right: last,
-        kind: JoinKind::Inner,
-        conditions: keys,
-        on_probes,
-        lock: None,
-    } = &**right
-    else {
+    let (middle, last, [eq]) = super::shape::logical_join(right, JoinKind::Inner)? else {
         return None;
     };
-    if !on_probes.is_empty()
-        || ![left, middle, last].into_iter().all(|n| super::shape::logical_scan(n).is_some())
-    {
-        return None;
+    for input in [left, middle, last] {
+        super::shape::logical_scan(input)?;
     }
-    let [eq] = keys.as_slice() else { return None };
     if access::join_equality(eq, RelationIndex(2))?.0.relation.0 != 1 {
         return None;
     }

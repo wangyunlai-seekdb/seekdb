@@ -53,21 +53,10 @@ impl Path {
         conditions: &[Predicate],
         spec: &ProjectionSpec<'_>,
     ) -> Option<Self> {
-        let LogicalPlan::Join {
-            left: a,
-            right: b,
-            conditions: first,
-            kind: JoinKind::Left,
-            on_probes,
-            lock: None,
-        } = left
-        else {
-            return None;
-        };
+        let (a, b, first) = shape::logical_join(left, JoinKind::Left)?;
         if !matches!(kind, JoinKind::Left | JoinKind::Inner | JoinKind::Full)
             || plain_scan(a) != Some(0)
             || plain_scan(b) != Some(1)
-            || !on_probes.is_empty()
             || spec.filter.is_empty()
             || !spec.filter.iter().all(|p| {
                 if kind == JoinKind::Full {
@@ -102,7 +91,7 @@ impl Path {
                 vec![]
             },
             inner: kind == JoinKind::Inner,
-            tests: [first.clone(), conditions.to_vec()],
+            tests: [first.to_vec(), conditions.to_vec()],
         })
     }
 
@@ -195,7 +184,7 @@ impl Path {
                 return Ok(None);
             };
             let rows = super::super::Path::filtered_rows(catalog, &driver, &self.filters, n)?;
-            let mut plan = computed::chain::filtered(driver, &filters);
+            let mut plan = filtered_scan(driver, &filters);
             let order = if self.inner {
                 [(1, third), (0, second)]
             } else {

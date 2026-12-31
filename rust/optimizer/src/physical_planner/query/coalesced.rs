@@ -26,18 +26,10 @@ pub(super) fn computed<T, I>(n: &Node<T, I>) -> bool {
 }
 
 fn parameter(slots: &[Vec<u64>], conditions: &[Predicate]) -> Option<(u64, Vec<InputSlot>)> {
-    let [Predicate::Compare {
-        left,
-        right,
-        operator,
-        ..
-    }] = conditions
-    else {
+    let [condition] = conditions else {
         return None;
     };
-    if access::key_comparison(*operator) != Some(Comparison::Eq) {
-        return None;
-    }
+    let (left, right) = access::equality_operands(condition)?;
     let (var, args) = match (left, right) {
         (Expr::Column(ColumnRef::Column(v)), Expr::Coalesce { operands, .. })
         | (Expr::Coalesce { operands, .. }, Expr::Column(ColumnRef::Column(v))) => (v, operands),

@@ -51,52 +51,16 @@ impl Request {
         node: &LogicalPlan<'_>,
         spec: &ProjectionSpec<'_>,
     ) -> Option<Self> {
-        let LogicalPlan::Join {
-            left,
-            right,
-            kind: JoinKind::Inner,
-            conditions,
-            on_probes,
-            lock: None,
-        } = node
-        else {
-            return None;
-        };
-        let LogicalPlan::Join {
-            left: a,
-            right: b,
-            kind: JoinKind::Inner,
-            conditions: prefix,
-            on_probes: probes,
-            lock: None,
-        } = left.as_ref()
-        else {
-            return None;
-        };
-        if !on_probes.is_empty()
-            || !probes.is_empty()
-            || plain_scan(a) != Some(0)
-            || plain_scan(b) != Some(1)
-            || plain_scan(right) != Some(2)
-        {
+        let (left, right, conditions) = shape::logical_join(node, JoinKind::Inner)?;
+        let (a, b, prefix) = shape::logical_join(left, JoinKind::Inner)?;
+        if plain_scan(a) != Some(0) || plain_scan(b) != Some(1) || plain_scan(right) != Some(2) {
             return None;
         }
         let mut equalities = vec![];
         let mut direct = vec![];
         let mut computed = None;
         for p in prefix.iter().chain(conditions).chain(&spec.filter) {
-            let Predicate::Compare {
-                left,
-                right,
-                operator,
-                ..
-            } = p
-            else {
-                return None;
-            };
-            if access::key_comparison(*operator) != Some(query::Comparison::Eq) {
-                return None;
-            }
+            let (left, right) = access::equality_operands(p)?;
             // TEXT storage widths can differ between function results
             // and stored columns without changing binary equality.
             let ty = left.sql_type()?;
@@ -221,9 +185,9 @@ impl Request {
             .zip(extra)
             .map(|([(l, n), (m, p)], [_, (t, _)])| {
                 let prefix = Node::Join {
-                    outer: Box::new(filtered(l, &[])),
+                    outer: Box::new(filtered_scan(l, &[])),
                     inner: Inner::Query(Box::new(PhysicalPlan {
-                        root: filtered(m, &[]),
+                        root: filtered_scan(m, &[]),
                         output: RowLayout::new(self.columns[x..x + y].to_vec()),
                     })),
                     condition: condition(JoinOutput::Matches, None),

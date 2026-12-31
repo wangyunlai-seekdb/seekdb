@@ -29,39 +29,20 @@ pub(super) struct Request {
 }
 
 pub(super) fn request(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) -> Option<Request> {
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Left,
-        conditions,
-        on_probes,
-        lock: None,
-    } = node
-    else {
+    let (left, right, [condition]) = super::shape::logical_join(node, JoinKind::Left)? else {
         return None;
     };
     super::shape::logical_scan(left)?;
-    if !on_probes.is_empty()
-        || !spec.filter.iter().any(|p| {
-            matches!(p, Predicate::Compare { left: Expr::Column(ColumnRef::Column(v)), operator, right, .. }
-                if v.relation.0 == 0 && !right.depends_on_row()
-                    && access::key_comparison(*operator) == Some(Comparison::Eq))
-        })
-    {
+    if !spec.filter.iter().any(|p| {
+        matches!(p, Predicate::Compare { left: Expr::Column(ColumnRef::Column(v)), operator, right, .. }
+            if v.relation.0 == 0 && !right.depends_on_row()
+                && access::key_comparison(*operator) == Some(Comparison::Eq))
+    }) {
         return None;
     }
-    let [Predicate::Compare {
-        left: Expr::Column(ColumnRef::Column(a)),
-        right: Expr::Column(ColumnRef::Column(b)),
-        operator,
-        ..
-    }] = conditions.as_slice()
-    else {
-        return None;
-    };
+    let (a, b) = access::column_equality(condition)?;
     let (outer, inner) = if a.relation.0 == 0 { (a, b) } else { (b, a) };
-    if access::key_comparison(*operator) != Some(Comparison::Eq)
-        || outer.relation.0 != 0
+    if outer.relation.0 != 0
         || inner.relation.0 != 1
         || !outer.column_type.sql_type.is_signed_integer()
         || outer.column_type.sql_type != inner.column_type.sql_type
@@ -71,52 +52,20 @@ pub(super) fn request(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) -> Opti
     let ColumnIdentity::Output(field) = inner.identity else {
         return None;
     };
-    let LogicalPlan::Inline {
-        input,
-        lateral: false,
-        row_presence: false,
-        ..
-    } = &**right
-    else {
-        return None;
-    };
-    let LogicalPlan::Project { input, columns, .. } = &**input else {
-        return None;
-    };
+    let (input, columns, _) = super::shape::inline_projection(right)?;
     let Expr::Column(ColumnRef::Column(key)) = &columns.get(field.0)?.expression else {
         return None;
     };
     if key.relation.0 != 0 || columns.iter().any(|p| !p.expression.is_immutable()) {
         return None;
     }
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Left,
-        on_probes,
-        conditions,
-        lock: None,
-    } = &**input
-    else {
-        return None;
-    };
-    if super::shape::logical_scan(left).is_none() || !on_probes.is_empty() || conditions.iter().any(|p| !p.is_immutable()) {
+    let (left, right, conditions) = super::shape::logical_join(input, JoinKind::Left)?;
+    super::shape::logical_scan(left)?;
+    if conditions.iter().any(|p| !p.is_immutable()) {
         return None;
     }
-    let LogicalPlan::Inline {
-        input,
-        lateral: false,
-        row_presence: false,
-        ..
-    } = &**right
-    else {
-        return None;
-    };
-    let LogicalPlan::Project { input, columns, .. } = &**input else {
-        return None;
-    };
-    if !matches!(**input, LogicalPlan::OneRow)
-        || columns.iter().any(|p| !p.expression.is_immutable())
+    let (input, columns, _) = super::shape::inline_projection(right)?;
+    if !matches!(input, LogicalPlan::OneRow) || columns.iter().any(|p| !p.expression.is_immutable())
     {
         return None;
     }
@@ -202,56 +151,27 @@ pub(super) struct Reverse {
 
 impl Reverse {
     pub(super) fn request(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) -> Option<Self> {
-        let LogicalPlan::Join {
-            left,
-            right,
-            kind: JoinKind::Left,
-            conditions,
-            on_probes,
-            lock: None,
-        } = node
-        else {
+        let (left, right, [condition]) = super::shape::logical_join(node, JoinKind::Left)? else {
             return None;
         };
-        if super::shape::logical_scan(left).is_none()
-            || !on_probes.is_empty()
-            || spec.filter.len() != 2
+        super::shape::logical_scan(left)?;
+        if spec.filter.len() != 2
             || spec.lock.is_some()
             || !spec.filter.iter().all(Predicate::is_immutable)
         {
             return None;
         }
-        let LogicalPlan::Inline {
-            input,
-            lateral: false,
-            row_presence: false,
-            ..
-        } = &**right
-        else {
-            return None;
-        };
-        let LogicalPlan::Project { input, columns, .. } = &**input else {
-            return None;
-        };
-        if super::shape::logical_scan(input).is_none()
-            || !columns.iter().all(|p| {
-                matches!(
-                    p.expression,
-                    Expr::Column(ColumnRef::Column(_)) | Expr::SignedInteger { .. }
-                )
-            })
-        {
+        let (input, columns, _) = super::shape::inline_projection(right)?;
+        super::shape::logical_scan(input)?;
+        if !columns.iter().all(|p| {
+            matches!(
+                p.expression,
+                Expr::Column(ColumnRef::Column(_)) | Expr::SignedInteger { .. }
+            )
+        }) {
             return None;
         }
-        let [Predicate::Compare {
-            left: Expr::Column(ColumnRef::Column(a)),
-            right: Expr::Column(ColumnRef::Column(b)),
-            operator,
-            ..
-        }] = conditions.as_slice()
-        else {
-            return None;
-        };
+        let (a, b) = access::column_equality(condition)?;
         let (a, b) = if a.relation.0 == 0 { (a, b) } else { (b, a) };
         let ColumnIdentity::Output(probe) = b.identity else {
             return None;
@@ -260,7 +180,6 @@ impl Reverse {
             || b.relation.0 != 1
             || !a.column_type.sql_type.is_signed_integer()
             || a.column_type.sql_type != b.column_type.sql_type
-            || access::key_comparison(*operator) != Some(Comparison::Eq)
             || !matches!(columns.get(probe.0)?.expression, Expr::Column(_))
         {
             return None;
@@ -275,21 +194,14 @@ impl Reverse {
             Some(&columns.get(i.0)?.expression)
         };
         let selective = spec.filter.iter().any(|p| {
-            let Predicate::Compare {
-                left: Expr::Column(ColumnRef::Column(x)),
-                right: Expr::Column(ColumnRef::Column(y)),
-                operator,
-                ..
-            } = p
-            else {
+            let Some((x, y)) = access::column_equality(p) else {
                 return false;
             };
-            access::key_comparison(*operator) == Some(Comparison::Eq)
-                && matches!(
-                    (field(x), field(y)),
-                    (Some(Expr::Column(_)), Some(Expr::SignedInteger { .. }))
-                        | (Some(Expr::SignedInteger { .. }), Some(Expr::Column(_)))
-                )
+            matches!(
+                (field(x), field(y)),
+                (Some(Expr::Column(_)), Some(Expr::SignedInteger { .. }))
+                    | (Some(Expr::SignedInteger { .. }), Some(Expr::Column(_)))
+            )
         });
         selective.then_some(Self {
             lookup: a.catalog_id()?.0,
@@ -410,25 +322,9 @@ pub(super) struct RangeProbe {
 
 impl RangeProbe {
     pub(super) fn request(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) -> Option<Self> {
-        let LogicalPlan::Join {
-            right,
-            kind: JoinKind::Left,
-            conditions,
-            on_probes,
-            lock: None,
-            ..
-        } = node
-        else {
-            return None;
-        };
-        let LogicalPlan::Scan { relation, .. } = &**right else {
-            return None;
-        };
-        if super::shape::logical_scan(right).is_none()
-            || !on_probes.is_empty()
-            || !spec.filter.is_empty()
-            || !spec.group_keys.is_empty()
-        {
+        let (_, right, conditions) = super::shape::logical_join(node, JoinKind::Left)?;
+        let (relation, _) = super::shape::logical_scan(right)?;
+        if !spec.filter.is_empty() || !spec.group_keys.is_empty() {
             return None;
         }
         let [test @ Predicate::Compare {
@@ -436,7 +332,7 @@ impl RangeProbe {
             right: Expr::Column(ColumnRef::Column(b)),
             operator,
             ..
-        }] = conditions.as_slice()
+        }] = conditions
         else {
             return None;
         };
@@ -448,7 +344,7 @@ impl RangeProbe {
         }
         use Comparison::*;
         let op = access::key_comparison(*operator)?;
-        let (inner, outer, comparison) = if a.relation == *relation {
+        let (inner, outer, comparison) = if a.relation == relation {
             (a, b, op)
         } else {
             (
@@ -467,7 +363,7 @@ impl RangeProbe {
             return None;
         };
         if !matches!(comparison, Lt | Le | Gt | Ge)
-            || inner.relation != *relation
+            || inner.relation != relation
             || outer.relation.0 >= relation.0
         {
             return None;
@@ -477,7 +373,7 @@ impl RangeProbe {
         if !spec.projection.iter().all(|p| {
             matches!(&p.expression, Expr::Column(ColumnRef::Column(v))
                 if v.relation.0 < relation.0
-                    || v.relation == *relation && v.catalog_id() == inner.catalog_id())
+                    || v.relation == relation && v.catalog_id() == inner.catalog_id())
         }) {
             return None;
         }

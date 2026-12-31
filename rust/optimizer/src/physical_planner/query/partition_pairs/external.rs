@@ -22,21 +22,8 @@ fn edge<'a, 'sql>(
     n: &'a LogicalPlan<'sql>,
     side: usize,
 ) -> Option<(&'a LogicalPlan<'sql>, &'a [Predicate])> {
-    let LogicalPlan::Join {
-        kind: JoinKind::Inner,
-        left,
-        right,
-        conditions,
-        lock: None,
-        on_probes,
-    } = n
-    else {
-        return None;
-    };
-    if plain_scan(right) != Some(side) || !on_probes.is_empty() {
-        return None;
-    }
-    Some((left, conditions))
+    let (left, right, conditions) = shape::logical_join(n, JoinKind::Inner)?;
+    (plain_scan(right) == Some(side)).then_some((left, conditions))
 }
 
 pub(in super::super) fn request(

@@ -19,18 +19,7 @@ use super::*;
 use sql_types::Oid;
 
 fn equality(p: &Predicate) -> Option<[u64; 2]> {
-    let Predicate::Compare {
-        left,
-        right,
-        operator,
-        ..
-    } = p
-    else {
-        return None;
-    };
-    if access::key_comparison(*operator) != Some(query::Comparison::Eq) {
-        return None;
-    }
+    let (left, right) = access::equality_operands(p)?;
     let (a, b) = (left.sql_type()?, right.sql_type()?);
     if !(a.is_signed_integer() && a == b)
         && ![a, b].iter().all(|ty| {
@@ -40,21 +29,7 @@ fn equality(p: &Predicate) -> Option<[u64; 2]> {
     {
         return None;
     }
-    let (x, y) = if left.references_outer() {
-        (left, right)
-    } else {
-        (right, left)
-    };
-    let Expr::OuterColumn {
-        levels: 1,
-        value: ColumnRef::Column(l),
-    } = x
-    else {
-        return None;
-    };
-    let Expr::Column(ColumnRef::Column(r)) = y else {
-        return None;
-    };
+    let (l, r) = shape::correlated_columns(left, right)?;
     Some([l.catalog_id()?.0, r.catalog_id()?.0])
 }
 
@@ -108,7 +83,7 @@ pub(super) fn build<C: PlanCatalog>(
     let branch = |leaves: Vec<(C::Table, f32)>, conditions: &[Arc<PhysicalExpr>]| {
         let mut children = leaves
             .into_iter()
-            .map(|(t, _)| filtered(t, conditions))
+            .map(|(t, _)| filtered_scan(t, conditions))
             .collect::<Vec<_>>();
         if children.len() == 1 {
             children.pop().unwrap()

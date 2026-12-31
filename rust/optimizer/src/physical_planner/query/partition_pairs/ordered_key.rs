@@ -39,30 +39,14 @@ pub(in super::super) fn candidate(node: &LogicalPlan<'_>) -> bool {
     if !on_probes.is_empty() || plain_scan(left) != Some(0) {
         return false;
     }
-    let LogicalPlan::Inline {
-        input,
-        lateral: false,
-        row_presence: false,
-        ..
-    } = right.as_ref()
-    else {
+    let Some((input, columns, [])) = shape::inline_projection(right) else {
         return false;
     };
-    let LogicalPlan::Project {
-        input,
-        columns,
-        final_outputs,
-        ..
-    } = input.as_ref()
-    else {
-        return false;
-    };
-    final_outputs.is_empty()
-        && columns
-            .iter()
-            .all(|c| c.expression.is_immutable() && !c.expression.contains_set_returning_call())
+    columns
+        .iter()
+        .all(|c| c.expression.is_immutable() && !c.expression.contains_set_returning_call())
         && matches!(
-            input.as_ref(),
+            input,
             LogicalPlan::Join {
                 kind: JoinKind::Inner,
                 ..

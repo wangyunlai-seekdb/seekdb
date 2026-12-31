@@ -55,18 +55,6 @@ pub(in super::super) fn split<T, I>(mut node: &Node<T, I>) -> Option<(&Node<T, I
     Some((outer, t))
 }
 
-pub(in super::super) fn filtered<T, I>(table: T, tests: &[Arc<PhysicalExpr>]) -> Node<T, I> {
-    let n = outer_node(Inner::Table(table));
-    if tests.is_empty() {
-        n
-    } else {
-        Node::Filter {
-            input: Box::new(n),
-            predicates: physical_expr::ExpressionGroup::predicates(tests.to_vec()),
-        }
-    }
-}
-
 fn condition<T, I>(output: JoinOutput, left_nulls: Option<usize>) -> JoinCondition<T, I> {
     JoinCondition {
         output,
@@ -193,19 +181,11 @@ impl Request {
                     ids = Some([v.catalog_id()?.0, b]);
                     continue;
                 }
-                let Predicate::Compare {
-                    left,
-                    right,
-                    operator,
-                    ..
-                } = p
-                else {
+                if keys.is_some() {
                     return None;
-                };
-                if keys.is_some()
-                    || access::key_comparison(*operator) != Some(query::Comparison::Eq)
-                    || left.sql_type() != right.sql_type()
-                {
+                }
+                let (left, right) = access::equality_operands(p)?;
+                if left.sql_type() != right.sql_type() {
                     return None;
                 }
                 let (l, r) = [(left, right), (right, left)]
@@ -313,7 +293,7 @@ impl Request {
                 };
                 let p = Path::filtered_rows(catalog, &last, &self.filters, p)?;
                 let local = hash(
-                    filtered(left, &[]),
+                    filtered_scan(left, &[]),
                     keyed(last, z, &computed, &tests),
                     computed_layout.clone(),
                     x,
@@ -345,8 +325,8 @@ impl Request {
             }
             let n = Path::filtered_rows(catalog, &left, &self.filters, n)?;
             let prefix = hash(
-                filtered(left, &tests),
-                filtered(middle, &[]),
+                filtered_scan(left, &tests),
+                filtered_scan(middle, &[]),
                 self.columns[x..x + y].to_vec(),
                 x,
                 (i, j),

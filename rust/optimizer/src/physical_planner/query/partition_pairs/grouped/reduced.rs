@@ -21,24 +21,10 @@ pub(in super::super::super) fn candidate(
     node: &LogicalPlan<'_>,
     spec: &ProjectionSpec<'_>,
 ) -> bool {
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Right,
-        conditions,
-        on_probes,
-        lock: None,
-    } = node
-    else {
+    let Some((left, right, [condition])) = shape::logical_join(node, JoinKind::Right) else {
         return false;
     };
-    let [Predicate::Compare {
-        operator,
-        left: a,
-        right: b,
-        ..
-    }] = conditions.as_slice()
-    else {
+    let Some((a, b)) = access::equality_operands(condition) else {
         return false;
     };
     let text = |e: &Expr| {
@@ -47,8 +33,6 @@ pub(in super::super::super) fn candidate(
     };
     plain_scan(left) == Some(0)
         && plain_scan(right) == Some(1)
-        && on_probes.is_empty()
-        && access::key_comparison(*operator) == Some(query::Comparison::Eq)
         && text(a)
         && text(b)
         && spec.group_keys.len() == 2

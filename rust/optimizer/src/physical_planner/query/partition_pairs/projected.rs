@@ -47,28 +47,10 @@ pub(in super::super) struct Request {
 }
 
 fn columns(node: &LogicalPlan<'_>) -> Option<Input> {
-    let LogicalPlan::Inline {
-        input,
-        lateral: false,
-        row_presence: false,
-        ..
-    } = node
-    else {
+    let (input, columns, []) = shape::inline_projection(node)? else {
         return None;
     };
-    let LogicalPlan::Project {
-        input,
-        columns,
-        final_outputs,
-        ..
-    } = input.as_ref()
-    else {
-        return None;
-    };
-    if !final_outputs.is_empty() {
-        return None;
-    }
-    let (scan, filters) = match input.as_ref() {
+    let (scan, filters) = match input {
         LogicalPlan::Filter { input, predicates }
             if predicates.iter().all(Predicate::is_immutable) =>
         {
@@ -188,19 +170,11 @@ impl Request {
         if !on_probes.is_empty() || !spec.filter.iter().all(Predicate::is_immutable) {
             return None;
         }
-        let [Predicate::Compare {
-            left: a,
-            right: b,
-            operator,
-            ..
-        }] = conditions.as_slice()
-        else {
+        let [condition] = conditions.as_slice() else {
             return None;
         };
-        if access::key_comparison(*operator) != Some(query::Comparison::Eq)
-            || !a.sql_type()?.is_signed_integer()
-            || a.sql_type() != b.sql_type()
-        {
+        let (a, b) = access::equality_operands(condition)?;
+        if !a.sql_type()?.is_signed_integer() || a.sql_type() != b.sql_type() {
             return None;
         }
         if matches!(

@@ -20,7 +20,7 @@ use physical_plan::{
     Operator as Node, PrimaryKeySelection, PrimaryScan, Projection, ProjectionItem as Item,
     ScanAccess,
 };
-use query::{ColumnRef, Expr, RelationIndex, RelationRef};
+use query::{ColumnRef, Expr, JoinKind, Predicate, RelationIndex, RelationRef, Var};
 use sql_types::Oid;
 
 pub(super) fn int4_key(expr: &Expr) -> Option<(usize, u64)> {
@@ -31,6 +31,83 @@ pub(super) fn int4_key(expr: &Expr) -> Option<(usize, u64)> {
         return None;
     }
     Some((v.relation.0, v.catalog_id()?.0))
+}
+
+/// A column of the immediate parent and a local column, in either operand order.
+pub(super) fn correlated_columns<'a>(
+    left: &'a Expr,
+    right: &'a Expr,
+) -> Option<(&'a Var, &'a Var)> {
+    match (left, right) {
+        (
+            Expr::OuterColumn {
+                levels: 1,
+                value: ColumnRef::Column(outer),
+            },
+            Expr::Column(ColumnRef::Column(inner)),
+        )
+        | (
+            Expr::Column(ColumnRef::Column(inner)),
+            Expr::OuterColumn {
+                levels: 1,
+                value: ColumnRef::Column(outer),
+            },
+        ) => Some((outer, inner)),
+        _ => None,
+    }
+}
+
+/// Borrow both inputs and all ON conditions of an unlocked join without ON probes.
+pub(super) fn logical_join<'a, 'sql>(
+    node: &'a LogicalPlan<'sql>,
+    expected: JoinKind,
+) -> Option<(
+    &'a LogicalPlan<'sql>,
+    &'a LogicalPlan<'sql>,
+    &'a [Predicate],
+)> {
+    let LogicalPlan::Join {
+        left,
+        right,
+        kind,
+        conditions,
+        on_probes,
+        lock: None,
+    } = node
+    else {
+        return None;
+    };
+    (*kind == expected && on_probes.is_empty()).then_some((left, right, conditions))
+}
+
+/// Only a direct, non-lateral projection without a row-presence marker.
+/// Callers decide whether they can preserve a final output mapping.
+pub(super) fn inline_projection<'a, 'sql>(
+    node: &'a LogicalPlan<'sql>,
+) -> Option<(
+    &'a LogicalPlan<'sql>,
+    &'a [query::TargetEntry<'sql>],
+    &'a [usize],
+)> {
+    let LogicalPlan::Inline {
+        input,
+        lateral: false,
+        row_presence: false,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    let LogicalPlan::Project {
+        input,
+        columns,
+        final_outputs,
+        ..
+    } = input.as_ref()
+    else {
+        return None;
+    };
+    Some((input, columns, final_outputs))
 }
 
 /// An unlocked logical scan without TABLESAMPLE or index hints.

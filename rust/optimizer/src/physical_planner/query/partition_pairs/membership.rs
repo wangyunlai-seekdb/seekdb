@@ -24,18 +24,6 @@ pub(in super::super) mod driver;
 mod bitmap;
 mod overlap;
 
-fn filtered<T, I>(table: T, predicates: &[Arc<PhysicalExpr>]) -> Node<T, I> {
-    let scan = outer_node(Inner::Table(table));
-    if predicates.is_empty() {
-        scan
-    } else {
-        Node::Filter {
-            input: Box::new(scan),
-            predicates: physical_expr::ExpressionGroup::predicates(predicates.to_vec()),
-        }
-    }
-}
-
 pub(in super::super) fn build<C: PlanCatalog>(
     catalog: &C,
     outer: &Node<C::Table, C::Index>,
@@ -150,9 +138,9 @@ pub(in super::super) fn build<C: PlanCatalog>(
         let rescans = if methods.materialize { 0. } else { (n - 1.).max(0.) * m };
         let loops = methods.nested_loop && n * m + rescans < n + m;
         children.push(Node::Join {
-            outer: Box::new(filtered(left, &outer_tests)),
+            outer: Box::new(filtered_scan(left, &outer_tests)),
             inner: Inner::Query(Box::new(PhysicalPlan {
-                root: filtered(right, &inner_tests),
+                root: filtered_scan(right, &inner_tests),
                 output: RowLayout::new(columns.clone()),
             })),
             method: if loops {
@@ -276,7 +264,7 @@ pub(in super::super) fn extend<C: PlanCatalog>(
         .map(|(outer, [_, (table, _)])| Node::Join {
             outer: Box::new(outer),
             inner: Inner::Query(Box::new(PhysicalPlan {
-                root: filtered(table, &[]),
+                root: filtered_scan(table, &[]),
                 output: output.clone(),
             })),
             method: JoinMethod::Hash {

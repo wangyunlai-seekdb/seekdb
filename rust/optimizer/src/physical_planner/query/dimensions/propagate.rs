@@ -15,7 +15,6 @@
 //! A strict equality to a projected key rejects a whole nullable
 //! dimension. Propagate its fixed value to the other dimension scans,
 //! retaining the correlated projection as the source of the probe key.
-use super::projected::split;
 use super::*;
 use physical_plan::{IndexSearch, ScanAccess};
 use query::{ColumnIdentity, Var};
@@ -29,19 +28,10 @@ pub(in super::super) struct Path {
 }
 
 fn equality(p: &Predicate, a: usize, b: usize) -> Option<(&Var, &Var)> {
-    let Predicate::Compare {
-        operator,
-        left: Expr::Column(ColumnRef::Column(x)),
-        right: Expr::Column(ColumnRef::Column(y)),
-        ..
-    } = p
-    else {
-        return None;
-    };
-    if access::key_comparison(*operator) != Some(Comparison::Eq)
-        || ![x, y]
-            .iter()
-            .all(|v| v.column_type.sql_type.base_type().is_signed_integer())
+    let (x, y) = access::column_equality(p)?;
+    if ![x, y]
+        .iter()
+        .all(|v| v.column_type.sql_type.base_type().is_signed_integer())
     {
         return None;
     }
@@ -64,16 +54,16 @@ impl Path {
         {
             return None;
         }
-        let (pair, branch, [link]) = split(node, JoinKind::Inner)? else {
+        let (pair, branch, [link]) = shape::logical_join(node, JoinKind::Inner)? else {
             return None;
         };
-        let (a, b, [ab]) = split(pair, JoinKind::Inner)? else {
+        let (a, b, [ab]) = shape::logical_join(pair, JoinKind::Inner)? else {
             return None;
         };
-        let (c, child, [cd]) = split(branch, JoinKind::Left)? else {
+        let (c, child, [cd]) = shape::logical_join(branch, JoinKind::Left)? else {
             return None;
         };
-        let (d, derived, [ds]) = split(child, JoinKind::Inner)? else {
+        let (d, derived, [ds]) = shape::logical_join(child, JoinKind::Inner)? else {
             return None;
         };
         if ![a, b, c, d]
@@ -125,7 +115,7 @@ impl Path {
         let LogicalPlan::Filter { input, predicates } = &**input else {
             return None;
         };
-        let (driver, result, []) = split(input, JoinKind::Inner)? else {
+        let (driver, result, []) = shape::logical_join(input, JoinKind::Inner)? else {
             return None;
         };
         let LogicalPlan::Inline {

@@ -35,24 +35,13 @@ fn equality<'a, 'sql>(
     &'a query::RelationRef<'sql>,
     query::Var,
 )> {
-    let LogicalPlan::Join {
-        left,
-        right,
-        conditions,
-        kind: JoinKind::Inner,
-        on_probes,
-        lock: None,
-    } = node
-    else {
+    let (left, right, [test]) = shape::logical_join(node, JoinKind::Inner)? else {
         return None;
     };
-    let LogicalPlan::Scan { table, .. } = right.as_ref() else {
+    let LogicalPlan::Scan { table, .. } = right else {
         return None;
     };
-    let [test] = conditions.as_slice() else {
-        return None;
-    };
-    if !on_probes.is_empty() || plain_scan(right) != Some(index) || !test.is_immutable() {
+    if plain_scan(right) != Some(index) || !test.is_immutable() {
         return None;
     }
     let (key, column) = access::join_equality(test, RelationIndex(index))?;

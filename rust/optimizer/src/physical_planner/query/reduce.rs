@@ -279,18 +279,9 @@ pub(super) fn preserving_merge(
     }
     let mut keys = Vec::new();
     for predicate in conditions {
-        let Predicate::Compare {
-            left,
-            right,
-            operator,
-            ..
-        } = predicate
-        else {
+        let Some((left, right)) = access::equality_operands(predicate) else {
             continue;
         };
-        if access::key_comparison(*operator) != Some(query::Comparison::Eq) {
-            continue;
-        }
         let a = left.sql_type()?;
         let b = right.sql_type()?;
         if !(a.is_signed_integer() && b.is_signed_integer()
@@ -401,17 +392,8 @@ pub(super) fn subtree_key(
     bindings: &mut super::PhysicalExprBuilder<'_>,
 ) -> Option<(physical_expr::InputSlot, physical_expr::InputSlot)> {
     conditions.iter().find_map(|p| {
-        let Predicate::Compare {
-            left,
-            right,
-            operator,
-            ..
-        } = p
-        else {
-            return None;
-        };
-        if access::key_comparison(*operator) != Some(query::Comparison::Eq)
-            || !left.sql_type()?.is_signed_integer()
+        let (left, right) = access::equality_operands(p)?;
+        if !left.sql_type()?.is_signed_integer()
             || !right.sql_type()?.is_signed_integer()
             || !matches!((left, right), (Expr::Column(_), Expr::Column(_)))
         {
@@ -856,21 +838,10 @@ pub(super) fn discard_unmatched_prefix(node: &mut LogicalPlan<'_>) {
     if !on_probes.is_empty() {
         return;
     }
-    let [Predicate::Compare {
-        left: a,
-        right: b,
-        operator,
-        ..
-    }] = conditions.as_slice()
-    else {
+    let [condition] = conditions.as_slice() else {
         return;
     };
-    if access::key_comparison(*operator) != Some(query::Comparison::Eq) {
-        return;
-    }
-    let (Expr::Column(query::ColumnRef::Column(a)), Expr::Column(query::ColumnRef::Column(b))) =
-        (a, b)
-    else {
+    let Some((a, b)) = access::column_equality(condition) else {
         return;
     };
     let LogicalPlan::Scan { relation: c, .. } = right.as_ref() else {
@@ -977,24 +948,7 @@ pub fn contradiction(tests: &[Predicate]) -> bool {
         return false;
     }
     fn equality(p: &Predicate) -> Option<(&Expr, i64)> {
-        let Predicate::Compare {
-            operator,
-            left,
-            right,
-            ..
-        } = p
-        else {
-            return None;
-        };
-        if access::key_comparison(*operator) != Some(query::Comparison::Eq) {
-            return None;
-        }
-        let (expr, value) = match (left, right) {
-            (e, Expr::SignedInteger { value, .. }) | (Expr::SignedInteger { value, .. }, e) => {
-                (e, *value)
-            }
-            _ => return None,
-        };
+        let (expr, value) = access::signed_literal_equality(p)?;
         expr.sql_type()?
             .is_signed_integer()
             .then_some((expr, value))

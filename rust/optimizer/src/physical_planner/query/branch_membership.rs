@@ -20,7 +20,7 @@ use physical_plan::{
     Inner, InnerReuse, JoinCondition, JoinMethod, JoinOutput, Operator as Node, PhysicalPlan,
     Projection, ProjectionItem,
 };
-use query::{ColumnRef, Expr, JoinKind, Predicate};
+use query::{ColumnRef, Expr, JoinKind};
 use sql_types::{ColumnDesc, RowLayout, SqlType};
 use std::collections::BTreeMap;
 
@@ -62,18 +62,10 @@ fn inspect(node: &LogicalPlan<'_>, fields: &mut Vec<Vec<u64>>) -> Option<()> {
             on_probes,
             lock: None,
         } if on_probes.is_empty() => {
-            let [Predicate::Compare {
-                operator,
-                left: a,
-                right: b,
-                ..
-            }] = conditions.as_slice()
-            else {
+            let [condition] = conditions.as_slice() else {
                 return None;
             };
-            if access::key_comparison(*operator) != Some(query::Comparison::Eq) {
-                return None;
-            }
+            let (a, b) = access::equality_operands(condition)?;
             let start = fields.len();
             inspect(left, fields)?;
             let split = fields.len();
@@ -94,35 +86,16 @@ fn inspect(node: &LogicalPlan<'_>, fields: &mut Vec<Vec<u64>>) -> Option<()> {
 }
 
 fn request(plan: &LogicalPlan<'_>) -> Option<Request> {
-    let LogicalPlan::Inline {
-        input,
-        lateral: false,
-        row_presence: false,
-        ..
-    } = plan
-    else {
+    let (input, [item], []) = shape::inline_projection(plan)? else {
         return None;
     };
-    let LogicalPlan::Project {
-        input,
-        columns,
-        final_outputs,
-        ..
-    } = input.as_ref()
-    else {
-        return None;
-    };
-    let [item] = columns.as_slice() else {
-        return None;
-    };
-    let LogicalPlan::Filter { input, predicates } = input.as_ref() else {
+    let LogicalPlan::Filter { input, predicates } = input else {
         return None;
     };
     let LogicalPlan::Join { left, right, .. } = input.as_ref() else {
         return None;
     };
-    if !final_outputs.is_empty()
-        || !matches!(**left, LogicalPlan::Join { .. })
+    if !matches!(**left, LogicalPlan::Join { .. })
         || !matches!(**right, LogicalPlan::Join { .. })
     {
         return None;

@@ -70,65 +70,19 @@ fn inputs<'a, 's>(node: &'a LogicalPlan<'s>, spec: &ProjectionSpec<'_>) -> Optio
     {
         return None;
     }
-    let LogicalPlan::Join {
-        left,
-        right,
-        conditions,
-        on_probes,
-        kind: JoinKind::Inner,
-        lock: None,
-    } = node
-    else {
+    let (left, right, [p]) = super::shape::logical_join(node, JoinKind::Inner)? else {
         return None;
     };
-    let [p] = conditions.as_slice() else {
-        return None;
-    };
-    if !on_probes.is_empty() {
-        return None;
-    }
     let (x, z) = pair(p, 2)?;
-    let LogicalPlan::Join {
-        left: a,
-        right: b,
-        conditions,
-        on_probes,
-        kind: JoinKind::Inner,
-        lock: None,
-    } = &**left
-    else {
-        return None;
-    };
-    if conditions.len() < 2 || !on_probes.is_empty() {
+    let (a, b, conditions) = super::shape::logical_join(left, JoinKind::Inner)?;
+    if conditions.len() < 2 {
         return None;
     }
-    let (
-        LogicalPlan::Scan {
-            table: a,
-            lock: None,
-            ..
-        },
-        LogicalPlan::Scan {
-            table: b,
-            lock: None,
-            ..
-        },
-        LogicalPlan::Scan {
-            table: c,
-            lock: None,
-            ..
-        },
-    ) = (&**a, &**b, &**right)
-    else {
-        return None;
-    };
-    let tables = [a, b, c];
-    if tables
-        .iter()
-        .any(|t| t.index_hints.is_some() || t.sampling.is_some())
-    {
-        return None;
-    }
+    let tables = [
+        super::shape::logical_scan(a)?.1,
+        super::shape::logical_scan(b)?.1,
+        super::shape::logical_scan(right)?.1,
+    ];
     let pairs = conditions
         .iter()
         .map(|p| pair(p, 1))

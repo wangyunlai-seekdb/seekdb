@@ -15,7 +15,7 @@
 //! Intersect two independently qualified key sets. Drive the first
 //! membership from distinct witnesses, then probe the second with a
 //! semi join. Do not merge the two EXISTS scopes or their candidate rows.
-use super::super::lateral_join;
+use super::super::{lateral_join, shape};
 use super::*;
 use query::{ColumnIdentity, Comparison, JoinKind, Predicate, RelationIndex};
 use values::ScalarValue;
@@ -35,59 +35,18 @@ pub(in super::super) struct Request {
 }
 
 fn scan<'a, 's>(node: &'a LogicalPlan<'s>) -> Option<&'a query::RelationRef<'s>> {
-    let LogicalPlan::Scan {
-        table, lock: None, ..
-    } = node
-    else {
-        return None;
-    };
-    (table.sampling.is_none()
-        && table.index_hints.is_none()
-        && table.partitions.is_none()
-        && table.snapshot.is_none())
-    .then_some(table)
-}
-
-fn join<'a, 's>(
-    node: &'a LogicalPlan<'s>,
-) -> Option<(&'a LogicalPlan<'s>, &'a LogicalPlan<'s>, &'a [Predicate])> {
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Inner,
-        conditions,
-        on_probes,
-        lock: None,
-    } = node
-    else {
-        return None;
-    };
-    if !on_probes.is_empty() {
-        return None;
-    }
-    Some((left, right, conditions))
+    let (_, table) = shape::logical_scan(node)?;
+    (table.partitions.is_none() && table.snapshot.is_none()).then_some(table)
 }
 
 fn arm<C: PlanCatalog>(catalog: &C, node: &LogicalPlan<'_>) -> Option<Arm> {
-    let LogicalPlan::Inline {
-        input,
-        lateral: false,
-        row_presence: false,
-        ..
-    } = node
-    else {
-        return None;
-    };
-    let LogicalPlan::Project { input, columns, .. } = &**input else {
-        return None;
-    };
-    let [target] = columns.as_slice() else {
+    let (input, [target], _) = shape::inline_projection(node)? else {
         return None;
     };
     let Expr::Column(ColumnRef::Column(key)) = &target.expression else {
         return None;
     };
-    let LogicalPlan::ScalarApply { outer, probes } = &**input else {
+    let LogicalPlan::ScalarApply { outer, probes } = input else {
         return None;
     };
     let LogicalPlan::Filter {
@@ -111,7 +70,7 @@ fn arm<C: PlanCatalog>(catalog: &C, node: &LogicalPlan<'_>) -> Option<Arm> {
         return None;
     }
     let candidate = scan(outer)?;
-    let (first, other, []) = join(&p.input)? else {
+    let (first, other, []) = shape::logical_join(&p.input, JoinKind::Inner)? else {
         return None;
     };
     let witness = scan(first)?;
@@ -173,10 +132,10 @@ pub(in super::super) fn request<C: PlanCatalog>(
     {
         return None;
     }
-    let (head, second, [y]) = join(node)? else {
+    let (head, second, [y]) = shape::logical_join(node, JoinKind::Inner)? else {
         return None;
     };
-    let (driver, first, [x]) = join(head)? else {
+    let (driver, first, [x]) = shape::logical_join(head, JoinKind::Inner)? else {
         return None;
     };
     let table = scan(driver)?;

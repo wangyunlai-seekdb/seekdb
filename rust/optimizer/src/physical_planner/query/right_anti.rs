@@ -53,34 +53,14 @@ pub(super) fn choose<C: PlanCatalog>(
     let (Node::Scan { table, .. }, Inner::Table(excluded)) = (outer, &inner.source) else {
         return Ok(None);
     };
-    let [Predicate::Compare {
-        left,
-        right,
-        operator,
-        ..
-    }] = predicates
-    else {
+    let [condition] = predicates else {
         return Ok(None);
     };
-    if access::key_comparison(*operator) != Some(Comparison::Eq) {
+    let Some((left, right)) = access::equality_operands(condition) else {
         return Ok(None);
-    }
-    let (a, b) = match (left, right) {
-        (
-            Expr::OuterColumn {
-                levels: 1,
-                value: ColumnRef::Column(a),
-            },
-            Expr::Column(ColumnRef::Column(b)),
-        )
-        | (
-            Expr::Column(ColumnRef::Column(b)),
-            Expr::OuterColumn {
-                levels: 1,
-                value: ColumnRef::Column(a),
-            },
-        ) => (a, b),
-        _ => return Ok(None),
+    };
+    let Some((a, b)) = super::shape::correlated_columns(left, right) else {
+        return Ok(None);
     };
     let [Predicate::Compare {
         left: Expr::Column(ColumnRef::Column(v)),

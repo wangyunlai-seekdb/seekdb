@@ -80,18 +80,8 @@ impl Request {
         node: &LogicalPlan<'_>,
         spec: &ProjectionSpec<'_>,
     ) -> Option<Self> {
-        let LogicalPlan::Join {
-            left,
-            right,
-            kind: JoinKind::Inner,
-            conditions,
-            on_probes,
-            lock: None,
-        } = node
-        else {
-            return None;
-        };
-        if plain_scan(left) != Some(0) || plain_scan(right) != Some(1) || !on_probes.is_empty() {
+        let (left, right, conditions) = shape::logical_join(node, JoinKind::Inner)?;
+        if plain_scan(left) != Some(0) || plain_scan(right) != Some(1) {
             return None;
         }
         let mut filters = [vec![], vec![]];
@@ -101,19 +91,11 @@ impl Request {
                 filters.get_mut(i)?.push(p.clone());
                 continue;
             }
-            let Predicate::Compare {
-                operator,
-                left,
-                right,
-                ..
-            } = p
-            else {
+            if keys.is_some() {
                 return None;
-            };
-            if keys.is_some()
-                || access::key_comparison(*operator) != Some(query::Comparison::Eq)
-                || left.sql_type() != right.sql_type()
-            {
+            }
+            let (left, right) = access::equality_operands(p)?;
+            if left.sql_type() != right.sql_type() {
                 return None;
             }
             keys = Some(

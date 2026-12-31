@@ -53,24 +53,10 @@ impl<'a, 'sql> Proof<'a, 'sql> {
         Some(i)
     }
     fn constant(&mut self, p: &Predicate, side: usize) -> Option<()> {
-        let Predicate::Compare {
-            left,
-            right,
-            operator,
-            ..
-        } = p
-        else {
-            return None;
-        };
-        if self.seed.is_some() || access::key_comparison(*operator) != Some(Comparison::Eq) {
+        if self.seed.is_some() {
             return None;
         }
-        let (column, value) = match (left, right) {
-            (e, Expr::SignedInteger { value, .. }) | (Expr::SignedInteger { value, .. }, e) => {
-                (e, *value)
-            }
-            _ => return None,
-        };
+        let (column, value) = access::signed_literal_equality(p)?;
         if self.bind(column)? != side || i32::try_from(value).is_err() {
             return None;
         }
@@ -96,18 +82,7 @@ impl<'a, 'sql> Proof<'a, 'sql> {
                 let next = self.scans.len();
                 let mut linked = false;
                 for p in conditions {
-                    let Predicate::Compare {
-                        left,
-                        right,
-                        operator,
-                        ..
-                    } = p
-                    else {
-                        return None;
-                    };
-                    if access::key_comparison(*operator) != Some(Comparison::Eq) {
-                        return None;
-                    }
+                    let (left, right) = access::equality_operands(p)?;
                     if next == 1 && (key(left).is_none() || key(right).is_none()) {
                         self.constant(p, 1)?;
                         continue;
@@ -178,19 +153,10 @@ impl Chain {
     // its own side. Two restrictions permit an inner product only after
     // both keys have been proven equal to the same non-null integer.
     fn fixed_full(node: &LogicalPlan<'_>, spec: &ProjectionSpec<'_>) -> Option<Self> {
-        let LogicalPlan::Join {
-            left,
-            right,
-            kind: JoinKind::Full,
-            conditions,
-            on_probes,
-            lock: None,
-        } = node
-        else {
+        let (left, right, [test]) = shape::logical_join(node, JoinKind::Full)? else {
             return None;
         };
-        if !on_probes.is_empty()
-            || !spec.order.is_empty()
+        if !spec.order.is_empty()
             || !spec.group_keys.is_empty()
             || !spec.group_sets.is_empty()
             || !spec.having.is_empty()
@@ -198,9 +164,6 @@ impl Chain {
         {
             return None;
         }
-        let [test] = conditions.as_slice() else {
-            return None;
-        };
         let (a, b) = access::join_equality(test, query::RelationIndex(1))?;
         if a.relation.0 != 0 || a.column_type.sql_type.builtin() != Some(Oid::INT4) {
             return None;
@@ -220,23 +183,7 @@ impl Chain {
         }
         let mut fixed = [None, None];
         for p in &spec.filter {
-            let Predicate::Compare {
-                operator,
-                left,
-                right,
-                ..
-            } = p
-            else {
-                return None;
-            };
-            if access::key_comparison(*operator) != Some(Comparison::Eq) {
-                return None;
-            }
-            let (col, value) = match (left, right) {
-                (col, Expr::SignedInteger { value, .. })
-                | (Expr::SignedInteger { value, .. }, col) => (col, *value),
-                _ => return None,
-            };
+            let (col, value) = access::signed_literal_equality(p)?;
             i32::try_from(value).ok()?;
             if fixed[side(col)?].replace(value).is_some() {
                 return None;
@@ -807,22 +754,10 @@ pub(super) fn cover_driver<C: PlanCatalog>(
 // An expression evaluated after null extension may read the key even
 // when it cannot be used to restrict the right scan itself.
 fn filtered_key(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) -> bool {
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Left,
-        conditions,
-        on_probes,
-        lock: None,
-    } = node
-    else {
-        return false;
-    };
-    let [eq] = conditions.as_slice() else {
+    let Some((left, right, [eq])) = shape::logical_join(node, JoinKind::Left) else {
         return false;
     };
     if spec.filter.is_empty()
-        || !on_probes.is_empty()
         || !spec.having.is_empty()
         || !spec.group_keys.is_empty()
         || !spec.group_sets.is_empty()
@@ -855,28 +790,10 @@ fn filtered_key(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) -> bool {
 // A LEFT (B LEFT C) ON B.k = constant may restrict the preserved
 // input B, but must retain every matching C and the lower ON predicate.
 fn nested_key(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) -> Option<Access> {
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Left,
-        conditions,
-        on_probes,
-        lock: None,
-    } = node
-    else {
+    let (left, right, [test]) = shape::logical_join(node, JoinKind::Left)? else {
         return None;
     };
-    let LogicalPlan::Join {
-        left: b,
-        right: c,
-        kind: JoinKind::Left,
-        conditions: child,
-        on_probes: probes,
-        lock: None,
-    } = &**right
-    else {
-        return None;
-    };
+    let (b, c, child) = shape::logical_join(right, JoinKind::Left)?;
     let (
         LogicalPlan::Scan { lock: None, .. },
         LogicalPlan::Scan {
@@ -885,14 +802,11 @@ fn nested_key(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) -> Option<Acces
             ..
         },
         LogicalPlan::Scan { lock: None, .. },
-        [test],
-    ) = (&**left, &**b, &**c, conditions.as_slice())
+    ) = (left, b, c)
     else {
         return None;
     };
-    if !on_probes.is_empty()
-        || !probes.is_empty()
-        || !test.is_immutable()
+    if !test.is_immutable()
         || !child.iter().all(Predicate::is_immutable)
         || !spec.filter.is_empty()
         || !spec.order.is_empty()
@@ -1028,29 +942,10 @@ pub(super) fn fixed_output(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) ->
 // if the first lookup supplies every output, and the trailing table
 // supplies only its join key.
 fn key_product(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) -> Option<()> {
-    let LogicalPlan::Join {
-        left,
-        right,
-        conditions,
-        kind: JoinKind::Inner,
-        lock: None,
-        on_probes,
-    } = node
-    else {
+    let (left, right, [condition]) = shape::logical_join(node, JoinKind::Inner)? else {
         return None;
     };
-    let LogicalPlan::Join {
-        left: first,
-        right: middle,
-        conditions: cross,
-        kind: JoinKind::Inner,
-        lock: None,
-        on_probes: extra,
-    } = &**left
-    else {
-        return None;
-    };
-    let [condition] = conditions.as_slice() else {
+    let (first, middle, []) = shape::logical_join(left, JoinKind::Inner)? else {
         return None;
     };
     let (key, _) = access::join_equality(condition, query::RelationIndex(2))?;
@@ -1064,12 +959,9 @@ fn key_product(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) -> Option<()> 
         return None;
     };
     if key.relation.0 != 1
-        || !cross.is_empty()
-        || !extra.is_empty()
-        || !on_probes.is_empty()
-        || !matches!(**first, LogicalPlan::Scan { lock: None, .. })
-        || !matches!(**middle, LogicalPlan::Inline { lateral: false, .. })
-        || !matches!(**right, LogicalPlan::Scan { lock: None, .. })
+        || !matches!(first, LogicalPlan::Scan { lock: None, .. })
+        || !matches!(middle, LogicalPlan::Inline { lateral: false, .. })
+        || !matches!(right, LogicalPlan::Scan { lock: None, .. })
         || !matches!(field,Expr::Column(ColumnRef::Column(v)) if v.relation.0==0 && v.column_type.sql_type.is_signed_integer())
         || access::key_comparison(*operator) != Some(Comparison::Eq)
         || !spec.order.is_empty()
@@ -1135,45 +1027,24 @@ pub(super) fn seek_covered<C: PlanCatalog>(
 // Only a projected lookup key is needed from the trailing scan. The
 // preceding lateral SELECT supplies one immutable row for every prefix.
 fn projected_key(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) -> Option<()> {
-    let LogicalPlan::Join {
-        left,
-        right,
-        conditions,
-        kind: JoinKind::Left,
-        lock: None,
-        on_probes,
-    } = node
-    else {
+    let (left, right, [condition]) = shape::logical_join(node, JoinKind::Left)? else {
         return None;
     };
     let LogicalPlan::Scan {
         relation,
         lock: None,
         ..
-    } = &**right
+    } = right
     else {
-        return None;
-    };
-    let [condition] = conditions.as_slice() else {
         return None;
     };
     let (v, key) = access::join_equality(condition, *relation)?;
-    let LogicalPlan::Join {
-        right: computed,
-        kind: JoinKind::Left,
-        conditions: join,
-        lock: None,
-        on_probes: extra,
-        ..
-    } = &**left
-    else {
-        return None;
-    };
+    let (_, computed, join) = shape::logical_join(left, JoinKind::Left)?;
     let LogicalPlan::Inline {
         input,
         lateral: true,
         ..
-    } = &**computed
+    } = computed
     else {
         return None;
     };
@@ -1184,12 +1055,10 @@ fn projected_key(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) -> Option<()
         || !columns
             .iter()
             .all(|t| t.expression.is_immutable() && !t.expression.contains_set_returning_call())
-        || !matches!(join.as_slice(), [Predicate::Truth(Expr::Boolean(true))])
+        || !matches!(join, [Predicate::Truth(Expr::Boolean(true))])
         || !matches!(v.identity, query::ColumnIdentity::Output(_))
         || v.relation.0 + 1 != relation.0
         || !v.column_type.sql_type.is_signed_integer()
-        || !on_probes.is_empty()
-        || !extra.is_empty()
         || !spec.group_keys.is_empty()
         || !spec.having.is_empty()
         || !spec.order.is_empty()

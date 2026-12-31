@@ -16,7 +16,7 @@
 //! stream. With a further inner equality on the preserved input, join
 //! those two sources locally before null-extending their rows.
 use super::*;
-use computed::chain::{filtered, hash, split};
+use computed::chain::{hash, split};
 
 pub(in super::super::super) struct Request {
     empty: Input,
@@ -31,17 +31,8 @@ impl Request {
         node: &LogicalPlan<'_>,
         spec: &ProjectionSpec<'_>,
     ) -> Option<Self> {
-        let (pair, tail) = match node {
-            LogicalPlan::Join {
-                left,
-                right,
-                kind: JoinKind::Inner,
-                conditions,
-                on_probes,
-                lock: None,
-            } if conditions.is_empty() && on_probes.is_empty() && plain_scan(right) == Some(2) => {
-                (left.as_ref(), true)
-            }
+        let (pair, tail) = match shape::logical_join(node, JoinKind::Inner) {
+            Some((left, right, [])) if plain_scan(right) == Some(2) => (left, true),
             _ => (node, false),
         };
         let LogicalPlan::Join {
@@ -174,7 +165,7 @@ impl Request {
             (
                 probes
                     .into_iter()
-                    .map(|(t, _, _)| filtered(t, &tests))
+                    .map(|(t, _, _)| filtered_scan(t, &tests))
                     .collect(),
                 0,
             )

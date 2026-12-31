@@ -130,7 +130,7 @@ pub(super) fn build<C: PlanCatalog>(
             paths.push((index, key.clone()));
         }
         children.push(Node::Join {
-            outer: Box::new(filtered(left, &tests)),
+            outer: Box::new(filtered_scan(left, &tests)),
             inner: Inner::Query(Box::new(PhysicalPlan {
                 root: Node::Scan {
                     table: right,

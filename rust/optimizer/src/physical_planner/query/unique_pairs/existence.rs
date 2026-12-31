@@ -29,30 +29,9 @@ pub(in super::super) struct Choice {
 }
 
 pub(super) fn equality(p: &Predicate) -> Option<(&Var, &Var)> {
-    let Predicate::Compare {
-        left,
-        right,
-        operator,
-        ..
-    } = p
-    else {
-        return None;
-    };
-    let (
-        Expr::OuterColumn {
-            levels: 1,
-            value: ColumnRef::Column(a),
-        },
-        Expr::Column(ColumnRef::Column(b)),
-    ) = (match (left, right) {
-        (Expr::OuterColumn { .. }, _) => (left, right),
-        _ => (right, left),
-    })
-    else {
-        return None;
-    };
-    (access::key_comparison(*operator) == Some(Comparison::Eq)
-        && b.relation.0 == 0
+    let (left, right) = access::equality_operands(p)?;
+    let (a, b) = super::super::shape::correlated_columns(left, right)?;
+    (b.relation.0 == 0
         && a.column_type.sql_type == b.column_type.sql_type
         && a.column_type.sql_type.is_signed_integer())
     .then_some((a, b))

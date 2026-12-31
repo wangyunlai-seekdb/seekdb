@@ -48,35 +48,8 @@ impl Keys {
         }
         let mut pairs = Vec::new();
         for filter in filters {
-            let Predicate::Compare {
-                left,
-                right,
-                operator,
-                ..
-            } = filter
-            else {
-                return None;
-            };
-            if access::key_comparison(*operator) != Some(Comparison::Eq) {
-                return None;
-            }
-            let (outer, inner) = match (left, right) {
-                (
-                    Expr::OuterColumn {
-                        levels: 1,
-                        value: ColumnRef::Column(a),
-                    },
-                    Expr::Column(ColumnRef::Column(b)),
-                )
-                | (
-                    Expr::Column(ColumnRef::Column(b)),
-                    Expr::OuterColumn {
-                        levels: 1,
-                        value: ColumnRef::Column(a),
-                    },
-                ) => (a, b),
-                _ => return None,
-            };
+            let (left, right) = access::equality_operands(filter)?;
+            let (outer, inner) = super::shape::correlated_columns(left, right)?;
             pairs.push((key(outer, relation)?, key(inner, RelationIndex(0))?));
         }
         let (Expr::Column(ColumnRef::Column(a)), Expr::Column(ColumnRef::Column(b))) =
@@ -463,43 +436,20 @@ fn existence(
     access::hash_equality(&conditions[1 - index], relation)?;
     let mut key = None;
     for (i, p) in probe.predicates.iter().enumerate() {
-        match p {
-            Predicate::Compare {
-                left,
-                right,
-                operator,
-                ..
-            } if access::key_comparison(*operator) == Some(Comparison::Eq) => {
-                let (outer, inner) = match (left, right) {
-                    (
-                        Expr::OuterColumn {
-                            levels: 1,
-                            value: ColumnRef::Column(v),
-                        },
-                        Expr::Column(ColumnRef::Column(w)),
-                    )
-                    | (
-                        Expr::Column(ColumnRef::Column(w)),
-                        Expr::OuterColumn {
-                            levels: 1,
-                            value: ColumnRef::Column(v),
-                        },
-                    ) => (v, w),
-                    _ => return None,
-                };
-                if key.is_some()
-                    || outer.relation != relation
-                    || inner.relation.0 != 0
-                    || !outer.column_type.sql_type.is_signed_integer()
-                    || !inner.column_type.sql_type.is_signed_integer()
-                {
-                    return None;
-                }
-                key = Some(i);
-            }
-            Predicate::Truth(Expr::Parameter(_) | Expr::Boolean(_) | Expr::Null) => (),
-            _ => return None,
+        if matches!(p, Predicate::Truth(Expr::Parameter(_) | Expr::Boolean(_) | Expr::Null)) {
+            continue;
         }
+        let (left, right) = access::equality_operands(p)?;
+        let (outer, inner) = super::shape::correlated_columns(left, right)?;
+        if key.is_some()
+            || outer.relation != relation
+            || inner.relation.0 != 0
+            || !outer.column_type.sql_type.is_signed_integer()
+            || !inner.column_type.sql_type.is_signed_integer()
+        {
+            return None;
+        }
+        key = Some(i);
     }
     Some((index, key?))
 }

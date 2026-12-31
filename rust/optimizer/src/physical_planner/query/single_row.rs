@@ -68,18 +68,7 @@ pub(super) fn request(spec: &ProjectionSpec<'_>, node: &LogicalPlan<'_>) -> Opti
         (JoinKind::Left | JoinKind::Right | JoinKind::Full | JoinKind::Inner, [p], []) => p,
         _ => return None,
     };
-    let Predicate::Compare {
-        left: Expr::Column(ColumnRef::Column(a)),
-        right: Expr::Column(ColumnRef::Column(b)),
-        operator,
-        ..
-    } = predicate
-    else {
-        return None;
-    };
-    if access::key_comparison(*operator) != Some(Comparison::Eq) {
-        return None;
-    }
+    let (a, b) = access::column_equality(predicate)?;
     let (base, derived) = if a.relation.0 == 0 { (a, b) } else { (b, a) };
     if base.relation.0 != 0
         || derived.relation.0 != 1

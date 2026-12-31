@@ -162,18 +162,7 @@ pub(super) fn request(node: &LogicalPlan<'_>, filters: &[Predicate]) -> Option<V
                 // l = scalar and l = constant imply scalar = constant. Put
                 // the guard on this inner join only, below null extension.
                 let guard = |p: &Predicate| {
-                    let Predicate::Compare {
-                        left,
-                        right,
-                        operator,
-                        ..
-                    } = p
-                    else {
-                        return None;
-                    };
-                    if access::key_comparison(*operator) != Some(Comparison::Eq) {
-                        return None;
-                    }
+                    let (left, right) = access::equality_operands(p)?;
                     let (col, scalar) = if matches!(right, Expr::Subquery { .. }) {
                         (left, right)
                     } else {

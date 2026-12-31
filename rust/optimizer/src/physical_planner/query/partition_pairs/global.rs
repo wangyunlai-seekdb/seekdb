@@ -132,18 +132,8 @@ impl Request {
         {
             return None;
         }
-        let LogicalPlan::Join {
-            left: a,
-            right: b,
-            kind: JoinKind::Inner,
-            conditions: prefix,
-            on_probes,
-            lock: None,
-        } = left.as_ref()
-        else {
-            return None;
-        };
-        if plain_scan(a) != Some(0) || plain_scan(b) != Some(1) || !on_probes.is_empty() {
+        let (a, b, prefix) = shape::logical_join(left, JoinKind::Inner)?;
+        if plain_scan(a) != Some(0) || plain_scan(b) != Some(1) {
             return None;
         }
         let mut ids = [None; 3];

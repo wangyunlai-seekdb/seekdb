@@ -86,19 +86,7 @@ pub(super) fn reduce<C: PlanCatalog>(
             }
             if matches!(kind, JoinKind::Inner | JoinKind::Straight) {
                 for cond in conditions {
-                    let Predicate::Compare {
-                        operator,
-                        left,
-                        right,
-                        ..
-                    } = cond
-                    else {
-                        continue;
-                    };
-                    if super::access::key_comparison(*operator) != Some(Comparison::Eq) {
-                        continue;
-                    }
-                    let (Some(a), Some(b)) = (column(left), column(right)) else {
+                    let Some((a, b)) = super::access::column_equality(cond) else {
                         continue;
                     };
                     if a.column_type.sql_type != b.column_type.sql_type {

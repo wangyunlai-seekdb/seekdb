@@ -67,36 +67,15 @@ fn keyed<T, I>(n: Node<T, I>, width: usize, tests: &[[Test; 2]], side: usize) ->
 
 impl Request {
     pub(in super::super::super) fn choose(node: &LogicalPlan<'_>) -> Option<Self> {
-        let LogicalPlan::Join {
-            left,
-            right,
-            kind: JoinKind::Full,
-            conditions,
-            on_probes,
-            lock: None,
-        } = node
-        else {
-            return None;
-        };
-        if conditions.len() < 2 || !on_probes.is_empty() {
+        let (left, right, conditions) = shape::logical_join(node, JoinKind::Full)?;
+        if conditions.len() < 2 {
             return None;
         }
         let inputs = [columns(left)?, columns(right)?];
         let mut keys = Vec::new();
         for p in conditions {
-            let Predicate::Compare {
-                left,
-                right,
-                operator,
-                ..
-            } = p
-            else {
-                return None;
-            };
-            if access::key_comparison(*operator) != Some(query::Comparison::Eq)
-                || !left.sql_type()?.is_signed_integer()
-                || left.sql_type() != right.sql_type()
-            {
+            let (left, right) = access::equality_operands(p)?;
+            if !left.sql_type()?.is_signed_integer() || left.sql_type() != right.sql_type() {
                 return None;
             }
             keys.push(

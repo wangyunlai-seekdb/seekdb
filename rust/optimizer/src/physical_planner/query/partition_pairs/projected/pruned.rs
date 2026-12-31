@@ -18,18 +18,8 @@ use super::*;
 use physical_plan::{AggregateExpr as Agg, SortKey};
 
 pub(in super::super::super) fn empty_keys(node: &LogicalPlan<'_>) -> Option<Vec<usize>> {
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: JoinKind::Left,
-        lock: None,
-        on_probes,
-        ..
-    } = node
-    else {
-        return None;
-    };
-    if !on_probes.is_empty() || plain_scan(right)? != 1 {
+    let (left, right, _) = shape::logical_join(node, JoinKind::Left)?;
+    if plain_scan(right)? != 1 {
         return None;
     }
     let input = columns(left)?;
@@ -223,7 +213,7 @@ impl Request {
         let stream = |scan: &Scan<'_, C::Table>, tables: Vec<C::Table>| {
             let children = tables
                 .into_iter()
-                .map(|t| computed::chain::filtered(t, scan.filters))
+                .map(|t| filtered_scan(t, scan.filters))
                 .collect();
             Node::Projection {
                 expressions: scan.projection.clone(),

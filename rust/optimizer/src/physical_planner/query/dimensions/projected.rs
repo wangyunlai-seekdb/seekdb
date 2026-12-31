@@ -26,38 +26,9 @@ pub(in super::super) struct Path {
     recheck: Predicate,
 }
 
-pub(super) fn split<'a, 's>(
-    node: &'a LogicalPlan<'s>,
-    expected: JoinKind,
-) -> Option<(&'a LogicalPlan<'s>, &'a LogicalPlan<'s>, &'a [Predicate])> {
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind,
-        conditions,
-        on_probes,
-        lock: None,
-    } = node
-    else {
-        return None;
-    };
-    (*kind == expected && on_probes.is_empty()).then_some((left, right, conditions))
-}
-
 fn key(p: &Predicate, base: usize) -> Option<(u64, usize)> {
-    let Predicate::Compare {
-        operator,
-        left: Expr::Column(ColumnRef::Column(a)),
-        right: Expr::Column(ColumnRef::Column(b)),
-        ..
-    } = p
-    else {
-        return None;
-    };
-    if access::key_comparison(*operator) != Some(Comparison::Eq)
-        || !a.column_type.sql_type.is_signed_integer()
-        || !b.column_type.sql_type.is_signed_integer()
-    {
+    let (a, b) = access::column_equality(p)?;
+    if !a.column_type.sql_type.is_signed_integer() || !b.column_type.sql_type.is_signed_integer() {
         return None;
     }
     let (a, b) = if a.relation.0 == base { (a, b) } else { (b, a) };
@@ -70,18 +41,7 @@ fn key(p: &Predicate, base: usize) -> Option<(u64, usize)> {
 impl Path {
     pub(in super::super) fn choose(node: &LogicalPlan<'_>, filters: &[Predicate]) -> Option<Self> {
         let [p] = filters else { return None };
-        let Predicate::Compare {
-            operator,
-            left,
-            right,
-            ..
-        } = p
-        else {
-            return None;
-        };
-        if access::key_comparison(*operator) != Some(Comparison::Eq) {
-            return None;
-        }
+        let (left, right) = access::equality_operands(p)?;
         let (var, literal) = match (left, right) {
             (Expr::Column(ColumnRef::Column(v)), k @ Expr::SignedInteger { .. })
             | (k @ Expr::SignedInteger { .. }, Expr::Column(ColumnRef::Column(v))) => (v, k),
@@ -93,44 +53,28 @@ impl Path {
         if var.relation.0 != 2 || !var.column_type.sql_type.is_signed_integer() {
             return None;
         }
-        let (base, last, []) = split(node, JoinKind::Inner)? else {
+        let (base, last, []) = shape::logical_join(node, JoinKind::Inner)? else {
             return None;
         };
         if !matches!(last, LogicalPlan::Inline { lateral: true, .. }) {
             return None;
         }
-        let (a, joined, [link]) = split(base, JoinKind::Left)? else {
+        let (a, joined, [link]) = shape::logical_join(base, JoinKind::Left)? else {
             return None;
         };
-        let (b, derived, [equated]) = split(joined, JoinKind::Inner)? else {
+        let (b, derived, [equated]) = shape::logical_join(joined, JoinKind::Inner)? else {
             return None;
         };
-        let LogicalPlan::Inline {
-            input,
-            lateral: false,
-            row_presence: false,
-            ..
-        } = derived
-        else {
+        let (input, columns, []) = shape::inline_projection(derived)? else {
             return None;
         };
-        let LogicalPlan::Project {
-            input,
-            columns,
-            final_outputs,
-            ..
-        } = input.as_ref()
-        else {
-            return None;
-        };
-        let (c, d, []) = split(input, JoinKind::Inner)? else {
+        let (c, d, []) = shape::logical_join(input, JoinKind::Inner)? else {
             return None;
         };
         if !shape::scan_at(a, 0)
             || !shape::scan_at(b, 1)
             || !shape::scan_at(c, 0)
             || !shape::scan_at(d, 1)
-            || !final_outputs.is_empty()
             || !columns.iter().all(|t| {
                 matches!(
                     t.expression,
