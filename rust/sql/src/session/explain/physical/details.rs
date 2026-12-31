@@ -46,6 +46,17 @@ fn conjunction(terms: &[String]) -> String {
     }
 }
 
+/// The size and the partitions of a hashed set of a recursive union.
+fn hashed_set(set: &executor::HashedSet) -> String {
+    format!(
+        "rows={} partitions={} memory={}kB disk={}kB",
+        set.rows,
+        set.partitions,
+        set.memory_bytes / 1024,
+        set.disk_bytes / 1024
+    )
+}
+
 impl Step {
     pub(super) fn details(&self, mut emit: impl FnMut(Detail<'_>)) {
         use Detail::*;
@@ -101,6 +112,18 @@ impl Step {
                     emit(Text("Working Table", &text));
                     if table.spill.spilled {
                         emit(Temp(&table.spill));
+                    }
+                }
+                if let Some(set) = &union.dedup {
+                    emit(Text("Dedup", &hashed_set(set)));
+                    if set.spill.spilled {
+                        emit(Temp(&set.spill));
+                    }
+                }
+                if let Some(set) = &union.index {
+                    emit(Text("Lookup Index", &hashed_set(set)));
+                    if set.spill.spilled {
+                        emit(Temp(&set.spill));
                     }
                 }
             }

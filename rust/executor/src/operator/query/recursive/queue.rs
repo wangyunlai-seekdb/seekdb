@@ -109,18 +109,15 @@ impl WorkQueue {
             self.bytes += bytes;
             self.peak = self.peak.max(self.bytes);
         } else {
-            let tail = match self.tail.as_mut() {
-                Some(tail) => tail,
+            let scratch = &mut self.scratch;
+            Self::encode(&row, scratch);
+            match self.tail.as_mut() {
+                Some(tail) => tail.append_row(&self.codec, scratch)?,
                 None => {
                     let (store, quota) = self.spill.as_ref().ok_or(Error::InvalidProgram)?;
-                    self.tail.insert(store.create_partition(quota)?)
+                    self.tail.insert(store.create_partition(quota)?).append_row(&self.codec, scratch)?
                 }
             };
-            self.scratch.clear();
-            self.scratch.extend_from_slice(&row.values);
-            self.scratch.push(ScalarValue::bigint(row.level));
-            self.scratch.push(row.probe.map_or(ScalarValue::NULL, ScalarValue::bigint));
-            tail.append_row(&self.codec, &self.scratch)?;
         }
         self.rows += 1;
         self.peak_rows = self.peak_rows.max(self.rows);
@@ -134,6 +131,20 @@ impl WorkQueue {
             self.refill()?;
         }
         Ok(self.prefix.front())
+    }
+
+    /// The layout of the file rows, for a caller that groups rows by the
+    /// same encoding (`WorkQueue::encode`).
+    pub(super) fn file_layout(&self) -> &RowLayout {
+        self.codec.layout()
+    }
+
+    /// The file form of `row`: its values, then the level and the probe.
+    pub(super) fn encode(row: &WorkRow, out: &mut Vec<ScalarValue>) {
+        out.clear();
+        out.extend_from_slice(&row.values);
+        out.push(ScalarValue::bigint(row.level));
+        out.push(row.probe.map_or(ScalarValue::NULL, ScalarValue::bigint));
     }
 
     pub(super) fn pop_front(&mut self) -> Result<Option<WorkRow>, Error> {

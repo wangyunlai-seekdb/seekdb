@@ -67,6 +67,11 @@ impl RowCodec {
         }
     }
 
+    /// The layout every row of this codec is encoded in.
+    pub fn layout(&self) -> &RowLayout {
+        &self.layout
+    }
+
     pub fn encode(&self, row: &[ScalarValue], out: &mut Vec<u8>) -> Result<(), Error> {
         if row.len() != self.layout.len() {
             return Err(Error::SpillSchemaMismatch);

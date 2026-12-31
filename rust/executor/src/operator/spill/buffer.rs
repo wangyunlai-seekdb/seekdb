@@ -34,7 +34,7 @@ use physical_expr::Error;
 use sql_types::RowLayout;
 use values::ScalarValue;
 
-use super::{RowCodec, SpillPartition, SpillQuota, SpillStats, SpillStore, SPILL_BLOCK_SIZE};
+use super::{resident, RowCodec, SpillPartition, SpillQuota, SpillStats, SpillStore};
 use crate::operator::memory::{row_bytes, MemoryBudget};
 
 type Row = Vec<ScalarValue>;
@@ -316,34 +316,6 @@ fn skip(position: &mut ScanPosition, file: &mut SpillPartition, length: u64) -> 
         skipped += 1;
     }
     Ok(())
-}
-
-/// Borrow `[offset, offset + len)` through the read-ahead window, refilling
-/// it with one block (or the range itself, if larger) when it does not hold
-/// the range.
-fn resident<'a>(
-    file: &mut SpillPartition,
-    window: &'a mut Vec<u8>,
-    window_start: &mut u64,
-    offset: u64,
-    len: usize,
-    length: u64,
-) -> Result<&'a [u8], Error> {
-    let end = offset.checked_add(len as u64).ok_or(Error::InvalidRow)?;
-    if offset >= *window_start && end <= window_start.saturating_add(window.len() as u64) {
-        let start = usize::try_from(offset - *window_start).map_err(|_| Error::InvalidRow)?;
-        return window.get(start..start.checked_add(len).ok_or(Error::InvalidRow)?).ok_or(Error::InvalidRow);
-    }
-    let remaining = usize::try_from(length.checked_sub(offset).ok_or(Error::InvalidRow)?)
-        .map_err(|_| Error::InvalidRow)?;
-    let want = SPILL_BLOCK_SIZE.max(len).min(remaining);
-    window
-        .try_reserve_exact(want.saturating_sub(window.len()))
-        .map_err(|_| Error::SpillMemory)?;
-    window.resize(want, 0);
-    file.read_exact_at(offset, window)?;
-    *window_start = offset;
-    window.get(..len).ok_or(Error::InvalidRow)
 }
 
 /// Row iterator over a buffer from its first row, for consumers bound to

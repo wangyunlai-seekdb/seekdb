@@ -62,6 +62,10 @@ pub(super) struct Union {
     pub traversal: Vec<(&'static str, String)>,
     /// The frontier under ANALYZE: its peak size and where its rows were.
     pub working: Option<executor::WorkingTable>,
+    /// The `UNION` deduplication set and the index of an indexed
+    /// recursion under ANALYZE.
+    pub dedup: Option<executor::HashedSet>,
+    pub index: Option<executor::HashedSet>,
 }
 
 impl Union {
@@ -74,6 +78,8 @@ impl Union {
             distinct,
             traversal: Vec::new(),
             working: None,
+            dedup: None,
+            index: None,
         };
         if let Some(state) = traversal {
             let keys = |key: &physical_expr::traversal::TraversalKey| {

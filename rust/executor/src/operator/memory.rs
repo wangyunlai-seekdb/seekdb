@@ -105,6 +105,12 @@ impl MemoryBudget {
     pub fn sort_target(&self) -> Option<usize> {
         self.sort_target
     }
+
+    /// The soft target of one hash structure, `work_mem` times
+    /// `hash_mem_multiplier`; `None` for a session-level budget.
+    pub fn hash_target(&self) -> Option<usize> {
+        self.hash_target
+    }
 }
 
 fn default_spill_dir() -> std::path::PathBuf {
